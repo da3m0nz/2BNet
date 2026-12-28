@@ -2,11 +2,13 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"mime"
@@ -303,19 +305,25 @@ func (a *app) autoLeakTestLocked() {
 		}
 		return
 	}
-	if a.leak.key != a.status.Session+a.status.ExitIP {
+	if a.leak.key != a.leakKeyLocked() {
 		a.startLeakTestLocked()
 	}
 }
 
+// leakKeyLocked changes when the results may change: with a new session, exit
+// IP, or UDP coming on or going off.
+func (a *app) leakKeyLocked() string {
+	return fmt.Sprint(a.status.Session, a.status.ExitIP, a.status.UDP)
+}
+
 func (a *app) startLeakTestLocked() {
-	key, exitIP := a.status.Session+a.status.ExitIP, a.status.ExitIP
+	key, exitIP, udp := a.leakKeyLocked(), a.status.ExitIP, a.status.UDP
 	if a.leak.running && a.leak.key == key {
 		return
 	}
 	a.leak = leakState{key: key, running: true}
 	go func() {
-		checks := runLeakTest(context.Background(), exitIP)
+		checks := runLeakTest(context.Background(), exitIP, udp)
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		if a.leak.key != key {
@@ -436,6 +444,7 @@ func (a *app) apiState(*http.Request) (any, error) {
 		today, month := a.usage.sum(p.ID, now)
 		profiles = append(profiles, map[string]any{
 			"id": p.ID, "name": p.Name, "host": p.Host, "port": p.Port, "user": p.User, "dns": p.DNS,
+			"udp_off": p.UDPOff, "udp_port": cmp.Or(p.UDPPort, udpgwDefaultPort),
 			"today": today, "month": month,
 		})
 	}
@@ -500,6 +509,8 @@ func (a *app) apiProfile(r *http.Request) (any, error) {
 		Port     int    `json:"port"`
 		User     string `json:"user"`
 		DNS      string `json:"dns"`
+		UDPOff   bool   `json:"udp_off"`
+		UDPPort  int    `json:"udp_port"`
 		Password string `json:"password"` // empty: keep the saved one
 	}
 	if err := decode(r, &in); err != nil {
@@ -508,6 +519,7 @@ func (a *app) apiProfile(r *http.Request) (any, error) {
 	p := Profile{
 		ID: in.ID, Name: strings.TrimSpace(in.Name), Host: strings.TrimSpace(in.Host), Port: in.Port,
 		User: strings.TrimSpace(in.User), DNS: strings.TrimSpace(in.DNS),
+		UDPOff: in.UDPOff, UDPPort: in.UDPPort,
 	}
 	if err := validateTarget(p.Host, p.Port); err != nil {
 		return nil, err
@@ -517,6 +529,9 @@ func (a *app) apiProfile(r *http.Request) (any, error) {
 	}
 	if ip, err := netip.ParseAddr(p.DNS); err != nil || !ip.Is4() || ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() {
 		return nil, coded(errInput, errors.New("dns"))
+	}
+	if p.UDPPort < 0 || p.UDPPort > 65535 {
+		return nil, coded(errInput, errors.New("udp_port"))
 	}
 	if p.Name == "" {
 		p.Name = p.Host
@@ -669,7 +684,7 @@ func (a *app) apiConnect(r *http.Request) (any, error) {
 	}
 	a.withHelper(Command{Type: "connect", Connect: &ConnectParams{
 		Profile: p.ID, IP: ip.String(), Port: p.Port, User: p.User,
-		Password: password, HostKey: p.HostKey, DNS: p.DNS,
+		Password: password, HostKey: p.HostKey, DNS: p.DNS, UDPPort: p.udpPort(),
 	}})
 	return ok{true}, nil
 }

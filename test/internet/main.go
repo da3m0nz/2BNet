@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"golang.org/x/sys/unix"
 )
 
 func main() {
@@ -28,6 +29,29 @@ func main() {
 	}
 	if len(os.Args) == 6 && os.Args[1] == "link" {
 		link(os.Args[2], os.Args[3], os.Args[4], os.Args[5])
+	}
+	if len(os.Args) == 3 && os.Args[1] == "udpwhoami" {
+		c, err := net.Dial("udp", os.Args[2])
+		if err != nil {
+			log.Fatal(err)
+		}
+		c.SetDeadline(time.Now().Add(3 * time.Second))
+		c.Write([]byte("whoami"))
+		b := make([]byte, 64)
+		n, err := c.Read(b)
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println(string(b[:n]))
+		return
+	}
+	if len(os.Args) == 3 && os.Args[1] == "udppersist" {
+		udpPersist(os.Args[2])
+		return
+	}
+	if len(os.Args) == 4 && os.Args[1] == "udpload" {
+		udpLoad(os.Args[2], os.Args[3])
+		return
 	}
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		host, _, _ := net.SplitHostPort(r.RemoteAddr)
@@ -55,20 +79,32 @@ func main() {
 		}
 		w.WriteMsg(m)
 	})
-	for _, n := range []string{"udp", "tcp"} {
-		go func() { log.Fatal(dns.ListenAndServe(":53", n, h)) }()
+	for _, ip := range []string{"203.0.113.53", "10.9.0.1"} {
+		for _, n := range []string{"udp", "tcp"} {
+			go func() { log.Fatal(dns.ListenAndServe(ip+":53", n, h)) }()
+		}
 	}
+	go serveSTUN("203.0.113.80:3478")
 	go func() {
 		pc, err := net.ListenPacket("udp", "203.0.113.80:9999")
 		if err != nil {
 			log.Fatal(err)
 		}
-		b := make([]byte, 64)
+		// The default buffer overflows in the load test and would lose packets.
+		if rc, err := pc.(*net.UDPConn).SyscallConn(); err == nil {
+			rc.Control(func(fd uintptr) { unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, 8<<20) })
+		}
+		b := make([]byte, 65535)
 		for {
 			n, a, err := pc.ReadFrom(b)
-			if err == nil {
-				pc.WriteTo(b[:n], a)
+			if err != nil {
+				continue
 			}
+			if string(b[:n]) == "whoami" {
+				pc.WriteTo([]byte(a.String()), a)
+				continue
+			}
+			pc.WriteTo(b[:n], a)
 		}
 	}()
 	log.Fatal(http.ListenAndServe(":80", nil))

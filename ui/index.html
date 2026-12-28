@@ -37,6 +37,7 @@
       <div><dt>IP خروجی</dt><dd id="ip" dir="ltr"></dd></div>
       <div><dt>مدت اتصال</dt><dd id="time"></dd></div>
       <div><dt>مصرف این اتصال</dt><dd id="used"></dd></div>
+      <div><dt>تماس و بازی (UDP)</dt><dd><span id="udp"></span> <button id="udphelp" class="link" hidden>راهنما</button></dd></div>
       <div><dt>پینگ تا اینترنت</dt><dd id="nping"></dd></div>
       <div><dt>پینگ تا سرور</dt><dd id="sping"></dd></div>
     </dl>
@@ -91,6 +92,10 @@
       </select>
     </label>
     <label id="customdns" hidden>آدرس DNS دلخواه<input id="dnsip" dir="ltr" inputmode="decimal"></label>
+    <div class="row end">
+      <label class="check grow"><input id="udpon" type="checkbox">عبور تماس و بازی (UDP)</label>
+      <label class="port">پورت udpgw<input id="udpport" dir="ltr" inputmode="numeric"></label>
+    </div>
     <p id="eerror" class="fielderror" role="alert" hidden></p>
     <div class="actions">
       <button id="save" class="primary" type="submit">ذخیره</button>

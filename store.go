@@ -22,9 +22,22 @@ type Profile struct {
 	Port    int    `json:"port"`
 	User    string `json:"user"`
 	DNS     string `json:"dns"`
+	UDPOff  bool   `json:"udp_off,omitempty"`
+	UDPPort int    `json:"udp_port,omitempty"` // 0: the default port
 	HostKey string `json:"host_key,omitempty"`
 	// LastIP is used when Host is a name and the kill switch blocks DNS.
 	LastIP string `json:"last_ip,omitempty"`
+}
+
+// udpPort returns the relay's port, or 0 if the user turned UDP off.
+func (p *Profile) udpPort() int {
+	switch {
+	case p.UDPOff:
+		return 0
+	case p.UDPPort == 0:
+		return udpgwDefaultPort
+	}
+	return p.UDPPort
 }
 
 type profileStore struct {

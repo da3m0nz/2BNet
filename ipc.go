@@ -34,6 +34,7 @@ type ConnectParams struct {
 	Password string `json:"password"`
 	HostKey  string `json:"host_key"` // authorized_keys format, always required
 	DNS      string `json:"dns"`
+	UDPPort  int    `json:"udp_port"` // port of badvpn-udpgw, 0: block UDP
 }
 
 type Command struct {
@@ -50,6 +51,7 @@ type Status struct {
 	Session    string    `json:"session"` // changes with every connect command
 	Up         uint64    `json:"up"`      // bytes since the session began
 	Down       uint64    `json:"down"`
+	UDP        bool      `json:"udp"`     // UDP works through the tunnel
 	UpRate     uint64    `json:"up_rate"` // bytes per second
 	DownRate   uint64    `json:"down_rate"`
 	ServerPing int       `json:"server_ping"` // ms, -1 unknown

@@ -14,7 +14,8 @@ cleanup() {
   pkill -9 -u bnettest 2>/dev/null; sleep 0.2; userdel bnettest 2>/dev/null || true
   rm -rf "$T" /var/lib/2BNet /etc/netns/bnc
 }
-trap cleanup EXIT
+trap cleanup EXIT; trap 'exit 1' TERM INT
+ip netns del bnc 2>/dev/null || true; ip netns del bns 2>/dev/null || true # left by a killed run
 C="ip netns exec bnc"; S="ip netns exec bns"
 pass() { echo "ok   $1"; }
 fail() { echo "FAIL $1"; exit 1; }
@@ -37,7 +38,8 @@ $C ip route add default via 10.9.0.1
 for a in 203.0.113.80 203.0.113.53; do $S ip addr add $a/32 dev lo; done
 if [ $IP6 ]; then $C ip -6 route add default via fd09::1; $S ip -6 addr add 2001:db8::80/128 dev lo nodad; fi
 
-go build -tags with_gvisor -ldflags "-X main.traceURL=http://203.0.113.80/cdn-cgi/trace -X main.leakUDPAddr=203.0.113.80:9999 -X main.leakIPv6Addr=[2001:db8::80]:80 -X main.leakDNSAddr=10.9.0.1:53" -o "$T/2bnet" .
+go build -tags with_gvisor -ldflags "-X main.traceURL=http://203.0.113.80/cdn-cgi/trace -X main.leakUDPAddr=203.0.113.80:9999 -X main.leakSTUNAddr=203.0.113.80:3478 -X main.udpgwRetry=1s -X main.udpgwProbeAddr=203.0.113.53:53 -X main.leakIPv6Addr=[2001:db8::80]:80 -X main.leakDNSAddr=10.9.0.1:53" -o "$T/2bnet" .
+UDPGW=${UDPGW:-$T/udpgw}; [ -x "$UDPGW" ] || bash server/install-udpgw.sh build "$UDPGW"
 useradd -M -s /usr/sbin/nologin bnettest; echo 'bnettest:correct horse' | chpasswd
 mkdir -p /run/sshd
 ssh-keygen -q -t ed25519 -N '' -f "$T/hk1"; ssh-keygen -q -t ed25519 -N '' -f "$T/hk2"
@@ -116,12 +118,36 @@ p=v["profiles"][0]; assert p["today"]["down"]>20_000_000 and p["today"]==p["mont
 L=$(leaks); [ "$L" = "ip=pass dns=pass ipv6=pass udp=pass bypass=pass bypass_dns=pass" ] && pass "leak test passes" || fail "leak test: $L"
 $C nft list table inet bnet >"$T/rules"; $C nft delete table inet bnet; api leaktest '{}' >/dev/null; sleep 0.3
 L=$(leaks); [[ $L == *"bypass=fail bypass_dns=fail" ]] && pass "leak test notices a missing kill switch" || fail "leak test missed it: $L"
+$C nft -f "$T/rules"
+
+# --- UDP through the real badvpn-udpgw ---
+[ "$(api state | get 'v["status"]["udp"]')" = False ] && pass "UDP is off without udpgw" || fail "udp on?"
+udpgw_start() { $S "$UDPGW" --listen-addr 127.0.0.1:7300 --loglevel warning >>"$T/udpgw.log" 2>&1 & GW=$!; PIDS+=($GW); }
+wait_udp() { for _ in $(seq 40); do [ "$(api state | get 'v["status"]["udp"]')" = $1 ] && return 0; sleep 0.25; done; return 1; }
+$C "$T/internet" udppersist 203.0.113.80:9999 & GAME=$!; sleep 0.5
+udpgw_start; wait_udp True && pass "a newly installed udpgw is found without reconnecting" || fail "udpgw not found"
+wait $GAME && pass "a program that was already sending gets through" || fail "old socket stays blocked"
+WHO=$($C $T/internet udpwhoami 203.0.113.80:9999 || true)
+[[ $WHO == *:* && $WHO != 10.9.0.2:* ]] && pass "UDP works and exits from the server" || fail "udp: $WHO"
+for i in 1 2 3; do # more flows in total than the relay has IDs
+  $C "$T/internet" udpload 203.0.113.80:9999 200 2>&1 || fail "200 parallel UDP flows, round $i"
+done; pass "3 x 200 parallel UDP flows, each gets its own data"
+$C "$T/internet" udpload 203.0.113.80:9999 500 >"$T/over" 2>&1 || true
+no_ "500 flows at once overload the relay but never mix data" "grep -q 'another socket' $T/over"
+no_ "UDP bound to the real network card still cannot leave" "$C dig +time=2 +tries=1 -b 10.9.0.2 @10.9.0.1 site.test"
+no_ "QUIC is still refused" "$C $T/internet udp 203.0.113.80:443"
+L=$(leaks); [[ $L == *"udp=pass"* && $L != *fail* ]] && pass "leak test accepts UDP from the server's address" || fail "leak: $L"
+kill $GW; wait_udp False && pass "a stopped udpgw is noticed" || fail "udp still on"
+no_ "UDP is blocked again" "$C $T/internet udp 203.0.113.80:9999"
+$C "$T/internet" udppersist 203.0.113.80:9999 & GAME=$!; sleep 0.5
+udpgw_start; wait_udp True && pass "and picked up when it returns" || fail "udpgw not back"
+wait $GAME && pass "a program that never stopped sending recovers too" || fail "old socket stays blocked"
 
 # --- second profile ---
 ID2=$(api profile '{"name":"two","host":"10.9.0.3","port":2223,"user":"bnettest","password":"correct horse","dns":"203.0.113.53"}' | get 'v["id"]')
 yes_ "the connected profile cannot be deleted" "api profile/delete '{\"id\":\"$ID\"}' | grep -q busy"
 yes_ "ping is refused while connected" "api ping '{\"host\":\"10.9.0.3\",\"port\":2223}' | grep -q busy"
-api select "{\"id\":\"$ID2\"}" >/dev/null; $C nft -f "$T/rules"
+api select "{\"id\":\"$ID2\"}" >/dev/null
 FP=$(api connect '{}' | get 'v["trust"]["fingerprint"]')
 [ "$FP" = "$(ssh-keygen -lf "$T/hk3.pub" | cut -d' ' -f2)" ] && pass "new server's key is read through the current tunnel" || fail "fingerprint 2"
 probe() { while :; do $C curl -s -m 1 "$@" http://203.0.113.80/ || true; sleep 0.05; done; }
@@ -141,6 +167,7 @@ sshd_stop; wait_state reconnecting || fail "lost server is noticed"; pass "lost 
 no_ "internet is blocked while the server is down" "$C $WEB"
 sshd_start "$T/hk1"; wait_state connected 100 || fail "reconnects by itself"; pass "reconnects by itself"
 yes_ "traffic flows again" "$C $WEB"
+wait_udp True && pass "UDP is back after the reconnect" || fail "no udp after reconnect"
 
 kill -9 "$APP"; sleep 1
 yes_ "tunnel survives a crash of the app" "$C $WEB | grep -qv 'from 10.9.0.2'"

@@ -73,10 +73,13 @@ func openTun(server netip.Addr, dnsServer string, h *tunHandler) (*tunDevice, er
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	st, err := tun.NewStack("gvisor", tun.StackOptions{
-		Context:         ctx,
-		Tun:             dev,
-		TunOptions:      opts,
-		UDPTimeout:      time.Minute,
+		Context:    ctx,
+		Tun:        dev,
+		TunOptions: opts,
+		UDPTimeout: time.Minute,
+		// The relay ties each of its sockets to one remote address.
+		UDPMapping:      tun.NATMappingAddressAndPortDependent,
+		UDPFiltering:    tun.NATFilteringAddressAndPortDependent,
 		Handler:         h,
 		Logger:          log,
 		InterfaceFinder: opts.InterfaceFinder,
@@ -86,6 +89,7 @@ func openTun(server netip.Addr, dnsServer string, h *tunHandler) (*tunDevice, er
 		dev.Close()
 		return nil, coded(errTun, err)
 	}
+	h.reset = st.ResetNetwork
 	return &tunDevice{dev, st, opts.Name, cancel}, nil
 }
 
@@ -120,6 +124,13 @@ type tunHandler struct {
 	dial     dialFunc
 	dns      *tunnelDNS
 	up, down atomic.Uint64
+
+	gw      atomic.Pointer[udpGateway] // nil: UDP is blocked
+	udpSeen atomic.Bool                // the relay worked before and may come back
+
+	// reset makes the stack ask JudgeFlow again about flows it already knows.
+	// It remembers a verdict for as long as the program keeps sending.
+	reset func()
 }
 
 func (h *tunHandler) JudgeFlow(network uint8, _, dst netip.AddrPort, _ []byte) tun.FlowVerdict {
@@ -129,9 +140,18 @@ func (h *tunHandler) JudgeFlow(network uint8, _, dst netip.AddrPort, _ []byte) t
 		return tun.FlowVerdict{Action: tun.ActionHijackDNS}
 	case network == protoTCP && (isDNS || dst.Addr().Unmap().Is4()):
 		return tun.FlowVerdict{Action: tun.ActionAccept}
+	case network == protoUDP && udpAllowed(dst):
+		if h.gw.Load() != nil {
+			return tun.FlowVerdict{Action: tun.ActionAccept}
+		}
+		if h.udpSeen.Load() {
+			// Reconnecting. Silence lets a call survive; an error would end it.
+			return tun.FlowVerdict{Action: tun.ActionDrop}
+		}
+		return tun.FlowVerdict{Action: tun.ActionReject}
 	case network == protoTCP, network == protoUDP:
-		// SSH cannot carry UDP. Rejecting quickly makes browsers fall back from
-		// QUIC to TCP at once, and keeps WebRTC from leaking anything.
+		// Rejecting quickly makes programs fall back at once, for example
+		// browsers from QUIC to TCP.
 		return tun.FlowVerdict{Action: tun.ActionReject}
 	}
 	return tun.FlowVerdict{Action: tun.ActionDrop}
@@ -165,8 +185,24 @@ func (h *tunHandler) NewConnectionEx(ctx context.Context, conn net.Conn, _, dst 
 	relay(conn, remote, &h.up, &h.down)
 }
 
-func (h *tunHandler) NewPacketConnectionEx(_ context.Context, conn N.PacketConn, _, _ M.Socksaddr, _ N.CloseHandlerFunc) {
-	conn.Close() // unreachable: JudgeFlow never accepts UDP
+func (h *tunHandler) NewPacketConnectionEx(_ context.Context, conn N.PacketConn, _, dst M.Socksaddr, _ N.CloseHandlerFunc) {
+	defer conn.Close()
+	g := h.gw.Load()
+	if g == nil {
+		return
+	}
+	f := g.open(dst.AddrPort(), func(b []byte) { _ = conn.WritePacket(buf.As(b), dst) }, func() { conn.Close() })
+	defer g.release(f)
+	for {
+		b := buf.NewPacket()
+		_, err := conn.ReadPacket(b)
+		if err != nil {
+			b.Release()
+			return
+		}
+		g.send(f, b.Bytes()) // copies
+		b.Release()
+	}
 }
 
 type countWriter struct {

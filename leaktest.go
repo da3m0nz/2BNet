@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"net"
 	"net/netip"
 	"strings"
@@ -30,6 +32,7 @@ type Check struct {
 
 // Variables, so that the integration test can point them elsewhere.
 var (
+	leakSTUNAddr = "stun.cloudflare.com:3478"
 	leakUDPAddr  = "162.159.200.1:123" // time.cloudflare.com
 	leakIPv6Addr = "[2606:4700:4700::1111]:443"
 	leakDNSAddr  = "1.1.1.1:53"
@@ -56,11 +59,14 @@ func answerDNSCheck(q *dns.Msg) *dns.Msg {
 	return m
 }
 
-func runLeakTest(ctx context.Context, exitIP string) []Check {
+// runLeakTest takes udp to know whether UDP is expected to work.
+func runLeakTest(ctx context.Context, exitIP string, udp bool) []Check {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	tests := []func(context.Context, string) Check{
-		checkIP, checkDNS, checkIPv6, checkUDP, checkBypass, checkBypassDNS,
+		checkIP, checkDNS, checkIPv6,
+		func(ctx context.Context, exitIP string) Check { return checkUDP(ctx, exitIP, udp) },
+		checkBypass, checkBypassDNS,
 	}
 	out := make([]Check, len(tests))
 	var wg sync.WaitGroup
@@ -138,14 +144,59 @@ func checkIPv6(ctx context.Context, _ string) Check {
 	return c
 }
 
-// checkUDP asks a public time server for the time. Any answer means that UDP,
-// and so WebRTC, can reach the internet outside the tunnel.
-func checkUDP(ctx context.Context, _ string) Check {
-	c := Check{Name: "udp", Result: checkPass}
-	if udpAnswers(ctx, &net.Dialer{}, leakUDPAddr, ntpRequest()) {
-		c.Result = checkFail
+// checkUDP asks a STUN server for the public address, as WebRTC does. If UDP
+// goes through the tunnel, that has to be the server's address. If it does not,
+// nothing may answer at all, so a time server is asked too.
+func checkUDP(ctx context.Context, exitIP string, expected bool) Check {
+	c := Check{Name: "udp", Result: checkFail}
+	if ip := stunAddress(ctx, leakSTUNAddr); ip != "" {
+		c.Detail = ip
+		if expected && ip == exitIP {
+			c.Result = checkPass
+		}
+		return c
+	}
+	answered := udpAsk(ctx, &net.Dialer{}, leakUDPAddr, ntpRequest()) != nil
+	switch {
+	case expected:
+		c.Result = checkUnknown // works perhaps, but from which address?
+	case !answered:
+		c.Result = checkPass
 	}
 	return c
+}
+
+const stunCookie = 0x2112a442
+
+func stunAddress(ctx context.Context, server string) string {
+	req := make([]byte, 20)
+	req[1] = 1 // binding request
+	binary.BigEndian.PutUint32(req[4:], stunCookie)
+	rand.Read(req[8:])
+	return parseSTUN(udpAsk(ctx, &net.Dialer{}, server, req), req[8:])
+}
+
+// parseSTUN returns the IPv4 address in a binding response, or "".
+func parseSTUN(b, id []byte) string {
+	if len(b) < 20 || binary.BigEndian.Uint16(b) != 0x0101 || !bytes.Equal(b[8:20], id) {
+		return ""
+	}
+	for b = b[20:]; len(b) >= 4; {
+		kind, n := binary.BigEndian.Uint16(b), int(binary.BigEndian.Uint16(b[2:]))
+		if len(b) < 4+n {
+			return ""
+		}
+		v := b[4 : 4+n]
+		if (kind == 0x0001 || kind == 0x0020) && n == 8 && v[1] == 1 {
+			ip := binary.BigEndian.Uint32(v[4:])
+			if kind == 0x0020 {
+				ip ^= stunCookie
+			}
+			return netip.AddrFrom4([4]byte(binary.BigEndian.AppendUint32(nil, ip))).String()
+		}
+		b = b[min(len(b), 4+(n+3)&^3):]
+	}
+	return ""
 }
 
 func ntpRequest() []byte {
@@ -154,10 +205,11 @@ func ntpRequest() []byte {
 	return b
 }
 
-func udpAnswers(ctx context.Context, d *net.Dialer, addr string, payload []byte) bool {
+// udpAsk sends payload up to three times and returns the first answer.
+func udpAsk(ctx context.Context, d *net.Dialer, addr string, payload []byte) []byte {
 	conn, err := d.DialContext(ctx, "udp4", addr)
 	if err != nil {
-		return false
+		return nil
 	}
 	defer conn.Close()
 	b := make([]byte, 1500)
@@ -167,10 +219,10 @@ func udpAnswers(ctx context.Context, d *net.Dialer, addr string, payload []byte)
 			continue
 		}
 		if n, err := conn.Read(b); err == nil && n > 0 {
-			return true
+			return b[:n]
 		}
 	}
-	return false
+	return nil
 }
 
 // checkBypass forces connections onto each real network card. This is what the
@@ -199,7 +251,7 @@ func checkBypassDNS(ctx context.Context, _ string) Check {
 	if err != nil {
 		return Check{Name: c.Name, Result: checkUnknown}
 	}
-	for _, leaked := range eachPhysical(func(d *net.Dialer) bool { return udpAnswers(ctx, d, leakDNSAddr, q) }) {
+	for _, leaked := range eachPhysical(func(d *net.Dialer) bool { return udpAsk(ctx, d, leakDNSAddr, q) != nil }) {
 		if leaked {
 			c.Result = checkFail
 		}

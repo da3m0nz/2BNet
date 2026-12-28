@@ -9,7 +9,7 @@ permissions:
   contents: read
 env:
   GOFLAGS: -tags=with_gvisor
-  DEV_VERSION: 0.2.0
+  DEV_VERSION: 0.3.0
 jobs:
   linux:
     runs-on: ubuntu-latest
@@ -22,6 +22,20 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y openssh-server nftables dnsutils
       - name: Full tunnel, leak and kill switch test
         run: sudo env "PATH=$PATH" GOFLAGS="$GOFLAGS" GOCACHE="$(go env GOCACHE)" GOMODCACHE="$(go env GOMODCACHE)" bash test/e2e.sh
+  udpgw-installer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck server/install-udpgw.sh
+      - name: Install, update and uninstall on a real server system
+        run: |
+          sudo bash server/install-udpgw.sh
+          sudo ss -ltnp | grep '127.0.0.1:7300.*badvpn-udpgw'
+          sudo UDPGW_PORT=7301 bash server/install-udpgw.sh
+          sudo ss -ltnp | grep '127.0.0.1:7301.*badvpn-udpgw'
+          sudo bash server/install-udpgw.sh uninstall
+          ! sudo ss -ltnp | grep badvpn-udpgw
   windows:
     runs-on: windows-latest
     timeout-minutes: 15

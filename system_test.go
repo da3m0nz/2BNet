@@ -49,7 +49,7 @@ func systemLeakTest(t *testing.T, server netip.AddrPort) {
 
 	// Without protection the test must notice. Not every runner has open UDP.
 	seen := map[string]string{}
-	for _, c := range runLeakTest(context.Background(), "192.0.2.99") {
+	for _, c := range runLeakTest(context.Background(), "192.0.2.99", false) {
 		t.Logf("unprotected: %+v", c)
 		seen[c.Name] = c.Result
 	}
@@ -71,7 +71,8 @@ func systemLeakTest(t *testing.T, server netip.AddrPort) {
 	}
 
 	resolver, _ := newTunnelDNS("192.0.2.53", up)
-	dev, err := openTun(server.Addr(), "1.1.1.1", &tunHandler{dial: up, dns: resolver})
+	h := &tunHandler{dial: up, dns: resolver}
+	dev, err := openTun(server.Addr(), "1.1.1.1", h)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,12 +102,22 @@ func systemLeakTest(t *testing.T, server netip.AddrPort) {
 	}
 	// The leak test itself, on this OS's resolver and network cards. The exit
 	// IP is unknown to the fake server, so only the other checks count.
-	for _, c := range runLeakTest(context.Background(), "") {
+	for _, c := range runLeakTest(context.Background(), "", false) {
 		t.Logf("leak test: %+v", c)
 		if c.Name != "ip" && c.Result != checkPass {
 			t.Errorf("leak test %s: %s %s", c.Name, c.Result, c.Detail)
 		}
 	}
+	// UDP through a relay that echoes: only the tunnel can answer here.
+	g, err := dialUDPGateway(context.Background(), fakeRelay(t), 1, &h.up, &h.down)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.gw.Store(g)
+	if b := udpAsk(context.Background(), &net.Dialer{}, "192.0.2.77:5000", []byte("echo")); string(b) != "echo" {
+		t.Errorf("UDP does not go through the tunnel: %q", b)
+	}
+	g.close()
 	dev.close()
 	if out := get(); out != "" {
 		t.Errorf("leak after the tunnel died: %q", out)

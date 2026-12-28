@@ -25,15 +25,15 @@ const errors = {
 const inputErrors = {
   host: "آدرس سرور درست نیست.", port: "پورت باید بین ۱ تا ۶۵۵۳۵ باشد.",
   user: "نام کاربری را وارد کنید.", password: "رمز عبور را وارد کنید.", dns: "آدرس DNS درست نیست.",
-  name: "نام خیلی طولانی است.", profile: "اول یک سرور اضافه یا انتخاب کنید.",
+  name: "نام خیلی طولانی است.", udp_port: "پورت udpgw باید بین ۱ تا ۶۵۵۳۵ باشد.", profile: "اول یک سرور اضافه یا انتخاب کنید.",
 };
 
 const checkNames = {
-  ip: "IP عمومی برنامه‌ها", dns: "DNS سیستم", ipv6: "IPv6", udp: "UDP", bypass: "دور زدن تونل با کارت شبکه",
+  ip: "IP عمومی برنامه‌ها", dns: "DNS سیستم", ipv6: "IPv6", udp: "UDP (تماس و بازی)", bypass: "دور زدن تونل با کارت شبکه",
   bypass_dns: "DNS از کارت شبکه", webrtc: "WebRTC مرورگر",
 };
 const checkTexts = {
-  pass: { ip: "همان IP سرور", dns: "از داخل تونل", ipv6: "بسته", udp: "بسته", bypass: "بسته", bypass_dns: "بسته", webrtc: "IP دیده نشد" },
+  pass: { ip: "همان IP سرور", dns: "از داخل تونل", ipv6: "بسته", udp: "بسته", bypass: "بسته", bypass_dns: "بسته", webrtc: "IP واقعی دیده نشد" },
   fail: { ip: "IP دیگری دیده شد", dns: "بیرون از تونل", ipv6: "باز است", udp: "باز است", bypass: "باز است", bypass_dns: "باز است", webrtc: "IP دیده شد" },
 };
 const icons = {
@@ -131,6 +131,9 @@ function render(v) {
     $("downrate").textContent = bytes(s.down_rate) + " در ثانیه";
     $("uprate").textContent = bytes(s.up_rate) + " در ثانیه";
     $("used").textContent = `${bytes(s.down)} دانلود، ${bytes(s.up)} آپلود`;
+    const current = v.profiles.find(p => p.id === s.profile) || {};
+    $("udp").textContent = s.udp ? "فعال" : current.udp_off ? "خاموش" : "روی سرور نصب نیست";
+    $("udphelp").hidden = s.udp || current.udp_off;
     $("sping").textContent = pingText(s.server_ping);
     $("nping").textContent = pingText(s.net_ping);
     $("time").textContent = duration(s.since);
@@ -164,7 +167,7 @@ function renderLeak(v) {
   if (k === leakKey) return;
   leakKey = k;
   $("checks").replaceChildren(...checks.map(c => {
-    let text = c.result === "unknown" ? "بررسی نشد" : checkTexts[c.result][c.name];
+    let text = c.result === "pass" && c.name === "udp" && c.detail ? "با IP سرور" : c.result === "unknown" ? "بررسی نشد" : checkTexts[c.result][c.name];
     if (c.result === "fail" && c.detail) text += ` (${c.detail})`;
     return el("li", c.result, icon(icons[c.result]), el("span", "name", checkNames[c.name]), el("span", "value", text));
   }));
@@ -268,6 +271,16 @@ $("second").onclick = () => act(async () => {
     await api("disconnect", {});
   }
 });
+$("udphelp").onclick = async () => {
+  const p = view.profiles.find(p => p.id === view.status.profile) || {};
+  const url = "https://raw.githubusercontent.com/da3m0nz/2BNet/main/server/install-udpgw.sh";
+  const port = p.udp_port && p.udp_port !== 7300 ? `UDPGW_PORT=${p.udp_port} ` : "";
+  const cmd = `curl -fsSLO ${url} && ${p.user === "root" ? "" : "sudo "}${port}bash install-udpgw.sh`;
+  if (await ask("فعال کردن تماس و بازی", "SSH به‌تنهایی UDP را عبور نمی‌دهد. با SSH وارد سرور شوید و این دستور را یک بار اجرا کنید. برنامه‌ی کوچک udpgw نصب می‌شود که فقط از داخل سرور در دسترس است. بعد از نصب، 2BNet خودش آن را پیدا می‌کند.", "کپی دستور", cmd)) {
+    await navigator.clipboard.writeText(cmd);
+  }
+};
+
 $("leakrun").onclick = () => act(() => api("leaktest", {}));
 
 $("pingall").onclick = async () => {
@@ -301,6 +314,8 @@ function openEditor(p) {
   $("dns").value = known ? dns : "custom";
   $("dnsip").value = known ? "" : dns;
   $("customdns").hidden = known;
+  $("udpon").checked = !p || !p.udp_off;
+  $("udpport").value = p ? p.udp_port : 7300;
   $("delete").hidden = !p;
   $("eerror").hidden = true;
   $("editor").showModal();
@@ -316,6 +331,7 @@ $("form").onsubmit = async e => {
   try {
     await api("profile", {
       id: editing, name: $("name").value, host: latin($("host").value), port: Number(latin($("port").value)) || 0,
+      udp_off: !$("udpon").checked, udp_port: Number(latin($("udpport").value)) || -1,
       user: $("user").value, password: $("password").value,
       dns: $("dns").value === "custom" ? latin($("dnsip").value) : $("dns").value,
     });

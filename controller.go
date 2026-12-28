@@ -51,6 +51,7 @@ func (c *controller) setState(state string, err error) {
 	c.status.Error, c.status.Detail = errorCode(err)
 	c.status.ServerPing, c.status.NetPing = -1, -1
 	if state != StateConnected {
+		c.status.UDP = false
 		c.status.ExitIP, c.status.ExitLoc = "", ""
 	}
 }
@@ -193,7 +194,12 @@ func (c *controller) run(ctx context.Context, p *ConnectParams) error {
 
 	for {
 		c.setState(StateConnected, nil)
+		sctx, cancel := context.WithCancel(ctx)
+		if p.UDPPort != 0 {
+			go h.keepUDP(sctx, p.UDPPort, func(on bool) { c.update(func(s *Status) { s.UDP = on }) })
+		}
 		c.watch(ctx, client, pool, p.DNS)
+		cancel()
 		pool.set(nil)
 		client.Close()
 		if ctx.Err() != nil {

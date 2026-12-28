@@ -44,6 +44,10 @@ button:disabled { opacity: .45; cursor: default; }
 .small { background: none; color: var(--muted); height: 28px; padding: 0 8px; font-size: 13px; border-radius: 8px; }
 .small:hover:enabled { background: var(--hover); color: var(--text); }
 .danger { color: var(--danger); margin-inline-start: auto; }
+.link { background: none; color: var(--accent); height: auto; padding: 0 4px; font-weight: 400; border-radius: 4px; }
+.row.end { align-items: flex-end; }
+.check { display: flex; align-items: center; gap: 8px; height: 36px; font-size: 14px; color: var(--text); }
+.check input { width: 16px; height: 16px; accent-color: var(--text); }
 .muted { color: var(--muted); font-size: 13px; }
 .fielderror { color: var(--danger); font-size: 13px; }
 
