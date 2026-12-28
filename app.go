@@ -113,6 +113,7 @@ func runApp() error {
 	}
 	defer os.Remove(a.path("instance.json"))
 
+	updateExtension()
 	go a.acceptHelper(hl)
 	srv := &http.Server{Handler: a.routes(), ReadHeaderTimeout: 10 * time.Second}
 	go srv.Serve(ui)
@@ -401,6 +402,8 @@ func (a *app) routes() http.Handler {
 	api("POST /api/disconnect", a.apiDisconnect)
 	api("POST /api/ping", a.apiPing)
 	api("POST /api/quit", a.apiQuit)
+	api("POST /api/settings", a.apiSettings)
+	api("POST /api/extension", a.apiExtension)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Host blocks DNS rebinding, Origin blocks other local pages.
@@ -454,7 +457,7 @@ func (a *app) apiState(*http.Request) (any, error) {
 	}
 	return map[string]any{
 		"status": s, "version": version, "leak": leak,
-		"active": a.store.Active, "profiles": profiles,
+		"active": a.store.Active, "profiles": profiles, "settings": a.store.Settings,
 	}, nil
 }
 
@@ -640,6 +643,7 @@ func (a *app) apiSelect(r *http.Request) (any, error) {
 func (a *app) apiConnect(r *http.Request) (any, error) {
 	a.mu.Lock()
 	p, found := a.store.get(a.store.Active)
+	settings := a.store.Settings
 	a.launchErr = nil
 	a.mu.Unlock()
 	if !found {
@@ -684,7 +688,7 @@ func (a *app) apiConnect(r *http.Request) (any, error) {
 	}
 	a.withHelper(Command{Type: "connect", Connect: &ConnectParams{
 		Profile: p.ID, IP: ip.String(), Port: p.Port, User: p.User,
-		Password: password, HostKey: p.HostKey, DNS: p.DNS, UDPPort: p.udpPort(),
+		Password: password, HostKey: p.HostKey, DNS: p.DNS, UDPPort: p.udpPort(), Settings: settings,
 	}})
 	return ok{true}, nil
 }
@@ -736,6 +740,35 @@ func (a *app) apiLeakTest(*http.Request) (any, error) {
 	}
 	a.startLeakTestLocked()
 	return ok{true}, nil
+}
+
+func (a *app) apiSettings(r *http.Request) (any, error) {
+	var s Settings
+	err := decode(r, &s)
+	if err == nil {
+		s.AdAllow, err = cleanDomains(s.AdAllow)
+	}
+	if err == nil {
+		s.Direct, err = cleanDomains(s.Direct)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := a.updateStore(func(st *profileStore) error { st.Settings = s; return nil }); err != nil {
+		return nil, err
+	}
+	a.mu.Lock()
+	attached := a.link != nil
+	a.mu.Unlock()
+	if attached {
+		return ok{true}, a.send(Command{Type: "settings", Settings: &s})
+	}
+	return ok{true}, nil
+}
+
+func (a *app) apiExtension(*http.Request) (any, error) {
+	dir, err := installExtension()
+	return map[string]string{"path": dir}, err
 }
 
 func (a *app) apiDisconnect(*http.Request) (any, error) {

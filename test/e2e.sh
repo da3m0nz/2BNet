@@ -38,7 +38,7 @@ $C ip route add default via 10.9.0.1
 for a in 203.0.113.80 203.0.113.53; do $S ip addr add $a/32 dev lo; done
 if [ $IP6 ]; then $C ip -6 route add default via fd09::1; $S ip -6 addr add 2001:db8::80/128 dev lo nodad; fi
 
-go build -tags with_gvisor -ldflags "-X main.traceURL=http://203.0.113.80/cdn-cgi/trace -X main.leakUDPAddr=203.0.113.80:9999 -X main.leakSTUNAddr=203.0.113.80:3478 -X main.udpgwRetry=1s -X main.udpgwProbeAddr=203.0.113.53:53 -X main.leakIPv6Addr=[2001:db8::80]:80 -X main.leakDNSAddr=10.9.0.1:53" -o "$T/2bnet" .
+go build -tags with_gvisor -ldflags "-X main.traceURL=http://203.0.113.80/cdn-cgi/trace -X main.leakUDPAddr=203.0.113.80:9999 -X main.leakSTUNAddr=203.0.113.80:3478 -X main.udpgwRetry=1s -X main.udpgwProbeAddr=203.0.113.53:53 -X main.leakIPv6Addr=[2001:db8::80]:80 -X main.leakDNSAddr=10.9.0.1:53 -X main.blocklistURL=http://203.0.113.80/list" -o "$T/2bnet" .
 UDPGW=${UDPGW:-$T/udpgw}; [ -x "$UDPGW" ] || bash server/install-udpgw.sh build "$UDPGW"
 useradd -M -s /usr/sbin/nologin bnettest; echo 'bnettest:correct horse' | chpasswd
 mkdir -p /run/sshd
@@ -59,6 +59,8 @@ WEB="curl -sf -m 4 http://203.0.113.80/"
 yes_ "baseline: internet reachable directly, as the client" "$C $WEB | grep -q 'from 10.9.0.2'"
 [ -z $IP6 ] || yes_ "baseline: IPv6 reachable directly" "$C curl -sf -m 4 'http://[2001:db8::80]/'"
 yes_ "baseline: UDP reachable directly" "$C $T/internet udp 203.0.113.80:9999"
+
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY # of the machine that runs the test
 
 # --- drive the real app through its HTTP API ---
 export HOME="$T/home" XDG_CONFIG_HOME="$T/home/.config" BNET_PRINT_URL=1 BNET_TEST_KEYRING=1; mkdir -p "$XDG_CONFIG_HOME"
@@ -142,6 +144,39 @@ no_ "UDP is blocked again" "$C $T/internet udp 203.0.113.80:9999"
 $C "$T/internet" udppersist 203.0.113.80:9999 & GAME=$!; sleep 0.5
 udpgw_start; wait_udp True && pass "and picked up when it returns" || fail "udpgw not back"
 wait $GAME && pass "a program that never stopped sending recovers too" || fail "old socket stays blocked"
+
+# --- ad blocking and direct sites, switched while connected ---
+# Every name in this internet has the same address, as behind a CDN.
+look() { $C dig +short +time=5 +tries=1 @8.8.4.4 "$1" ${2:-A}; }
+from() { $C curl -skf -m 5 --resolve "$1:443:203.0.113.80" --resolve "$1:80:203.0.113.80" "${2:-http}://$1/" ${3:-}; } # who does the site see?
+SERVER_SEES=$(from site.test)
+yes_ "ads resolve while blocking is off" "look x.ads.test | grep -q 203"
+api settings '{"ad_block":true,"ad_allow":[],"direct_on":false,"direct":[]}' >/dev/null
+for _ in $(seq 40); do [ "$(api state | get 'v["status"]["ad_rules"]')" = 2 ] && break; sleep 0.25; done
+[ "$(api state | get 'v["status"]["ad_rules"]')" = 2 ] && pass "ad list is loaded, without its bad lines" || fail "ad list"
+no_ "the list was not fetched past the tunnel" "grep -q 'list for 10.9.0.2' $T/internet.log"
+yes_ "ads are blocked, with subdomains" "[ -z \"\$(look ads.test)\$(look a.b.ads.test)\" ]"
+yes_ "a tracker behind an alias is blocked" "[ -z \"\$(look metrics.site.test)\" ]"
+yes_ "other names still resolve" "look site.test | grep -q 203 && look nads.test | grep -q 203"
+yes_ "browsers are told to use the system's DNS" "$C dig +time=5 +tries=1 @8.8.4.4 use-application-dns.net | grep -q NXDOMAIN"
+sleep 1; [ "$(api state | get 'v["status"]["ad_hits"]')" -ge 3 ] && pass "blocked requests are counted" || fail "ad_hits"
+yes_ "a bad site name is refused" "api settings '{\"direct\":[\"no spaces\"]}' | grep -q domain"
+api settings '{"ad_block":true,"ad_allow":["ads.test"],"direct_on":true,"direct":["https://bank.test/login"]}' >/dev/null
+yes_ "exceptions resolve" "look x.ads.test | grep -q 203"
+[ "$(from www.bank.test)" = "$SERVER_SEES" ] && pass "without a lookup first, even a direct site stays in the tunnel" || fail "direct without lookup"
+look www.bank.test >/dev/null
+[ "$(from www.bank.test)" = "from 10.9.0.2" ] && pass "a direct site sees the real address (HTTP)" || fail "direct http: $(from www.bank.test)"
+[ "$(from www.bank.test https)" = "from 10.9.0.2" ] && pass "a direct site sees the real address (HTTPS)" || fail "direct https"
+[ "$(from site.test)$(from site.test https)" = "$SERVER_SEES$SERVER_SEES" ] && pass "another site on the same address stays in the tunnel" || fail "shared address leaks"
+[ "$($C curl -skf -m 5 https://203.0.113.80/)" = "$SERVER_SEES" ] && pass "a connection without a name stays in the tunnel" || fail "nameless leaks"
+no_ "other programs cannot use the opening" "$C setpriv --reuid bnettest --clear-groups curl -sf -m 3 --interface vc http://203.0.113.80/"
+$C curl -skf -m 30 --resolve www.bank.test:443:203.0.113.80 https://www.bank.test/big | sha256sum >"$T/a"
+yes_ "20 MB through a direct connection arrive intact" "cmp $T/a $T/b"
+api settings '{"ad_block":false,"direct_on":false,"direct":["bank.test"]}' >/dev/null; sleep 0.3
+[ "$(from www.bank.test)" = "$SERVER_SEES" ] && pass "switched off, the site is back in the tunnel" || fail "direct off"
+no_ "and the firewall is closed for its address again, even for root" "$C curl -sf -m 3 --interface vc http://203.0.113.80/"
+api leaktest '{}' >/dev/null; sleep 0.3; L=$(leaks); [[ $L != *fail* && $L == *bypass=pass* ]] && pass "leak test passes again" || fail "leak: $L"
+yes_ "ads resolve again" "look x.ads.test | grep -q 203"
 
 # --- second profile ---
 ID2=$(api profile '{"name":"two","host":"10.9.0.3","port":2223,"user":"bnettest","password":"correct horse","dns":"203.0.113.53"}' | get 'v["id"]')

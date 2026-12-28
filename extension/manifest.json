@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "2BNet - هماهنگی مکان",
+  "description": "مکان، ساعت و زبان مرورگر را با سرور 2BNet یکی می‌کند.",
+  "version": "0.4.0",
+  "minimum_chrome_version": "120",
+  "icons": { "128": "icon.png" },
+  "action": { "default_popup": "popup.html", "default_icon": "icon.png" },
+  "background": { "service_worker": "background.js" },
+  "permissions": ["storage", "scripting", "alarms", "declarativeNetRequest"],
+  "host_permissions": ["<all_urls>"]
+}

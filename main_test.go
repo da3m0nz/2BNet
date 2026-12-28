@@ -33,7 +33,7 @@ func TestDoHAndCache(t *testing.T) {
 		w.Write(out)
 	}))
 	defer srv.Close()
-	d, err := newTunnelDNS("1.1.1.1", (&net.Dialer{}).DialContext)
+	d, err := newTunnelDNS("1.1.1.1", (&net.Dialer{}).DialContext, newFeatures())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func TestDoHAndCache(t *testing.T) {
 }
 
 func TestDNSFailureIsServfail(t *testing.T) {
-	d, _ := newTunnelDNS("192.0.2.53", func(context.Context, string, string) (net.Conn, error) { return nil, net.ErrClosed })
+	d, _ := newTunnelDNS("192.0.2.53", func(context.Context, string, string) (net.Conn, error) { return nil, net.ErrClosed }, newFeatures())
 	if m := d.handle(context.Background(), new(dns.Msg).SetQuestion("a.test.", dns.TypeA)); m.Rcode != dns.RcodeServerFailure {
 		t.Fatal(m.Rcode)
 	}
@@ -126,7 +126,7 @@ func TestDNSCheckIsNotForwarded(t *testing.T) {
 	d, _ := newTunnelDNS("192.0.2.53", func(context.Context, string, string) (net.Conn, error) {
 		t.Error("the check name left the resolver")
 		return nil, net.ErrClosed
-	})
+	}, newFeatures())
 	m := d.handle(context.Background(), new(dns.Msg).SetQuestion("AbC"+dnsCheckSuffix, dns.TypeA))
 	if len(m.Answer) != 1 || m.Answer[0].(*dns.A).A.String() != dnsCheckAddr.String() {
 		t.Fatal(m)

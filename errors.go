@@ -44,4 +44,5 @@ const (
 	errInput       = "input"
 	errKeychain    = "keychain"
 	errBusy        = "busy"
+	errDomain      = "domain"
 )

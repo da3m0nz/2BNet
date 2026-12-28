@@ -124,10 +124,13 @@ func (t *tunDevice) close() {
 type tunHandler struct {
 	dial     dialFunc
 	dns      *tunnelDNS
+	feat     *features
 	up, down atomic.Uint64
 
 	gw      atomic.Pointer[udpGateway] // nil: UDP is blocked
 	udpSeen atomic.Bool                // the relay worked before and may come back
+
+	physical atomic.Pointer[net.Interface] // carries the SSH connection
 
 	// reset makes the stack ask JudgeFlow again about flows it already knows.
 	// It remembers a verdict for as long as the program keeps sending.
@@ -139,6 +142,8 @@ func (h *tunHandler) JudgeFlow(network uint8, _, dst netip.AddrPort, _ []byte) t
 	switch {
 	case network == protoUDP && isDNS:
 		return tun.FlowVerdict{Action: tun.ActionHijackDNS}
+	case network == protoTCP && h.feat.refuseAddr(dst):
+		return tun.FlowVerdict{Action: tun.ActionReject}
 	case network == protoTCP && (isDNS || dst.Addr().Unmap().Is4()):
 		return tun.FlowVerdict{Action: tun.ActionAccept}
 	case network == protoUDP && udpAllowed(dst):
@@ -172,6 +177,10 @@ func (h *tunHandler) NewConnectionEx(ctx context.Context, conn net.Conn, _, dst 
 		h.dns.serveTCP(ctx, conn)
 		return
 	}
+	if h.feat.maybeDirect(dst.Addr) {
+		h.serveMaybeDirect(ctx, conn, dst)
+		return
+	}
 	remote, err := h.dial(ctx, "tcp", dst.String())
 	if err != nil {
 		// Answers with a TCP reset, so the program sees "connection refused".
@@ -184,6 +193,65 @@ func (h *tunHandler) NewConnectionEx(ctx context.Context, conn net.Conn, _, dst 
 		return
 	}
 	relay(conn, remote, &h.up, &h.down)
+}
+
+func (h *tunHandler) useInterfaceOf(local net.Addr) {
+	a, ok := local.(*net.TCPAddr)
+	if !ok {
+		return
+	}
+	ifs, _ := net.Interfaces()
+	for _, i := range ifs {
+		addrs, _ := i.Addrs()
+		for _, x := range addrs {
+			if n, ok := x.(*net.IPNet); ok && n.IP.Equal(a.IP) {
+				h.physical.Store(&i)
+				return
+			}
+		}
+	}
+	h.physical.Store(nil)
+}
+
+// serveMaybeDirect handles connections to an address that a direct site uses.
+// Only if the connection itself names a direct site does it skip the tunnel.
+func (h *tunHandler) serveMaybeDirect(ctx context.Context, conn net.Conn, dst M.Socksaddr) {
+	// Accept first, because the program sends the name only after that.
+	if err := N.ReportHandshakeSuccess(conn); err != nil {
+		conn.Close()
+		return
+	}
+	name, head := sniffName(conn)
+	var remote net.Conn
+	var direct bool
+	if i := h.physical.Load(); i != nil && h.feat.isDirect(name) {
+		dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		c, err := boundDialer(*i).DialContext(dctx, "tcp4", dst.String())
+		cancel()
+		if err == nil {
+			remote, direct = c, true
+		}
+	}
+	if remote == nil {
+		c, err := h.dial(ctx, "tcp", dst.String())
+		if err != nil {
+			conn.Close()
+			return
+		}
+		remote = c
+	}
+	up, down := &h.up, &h.down
+	if direct { // not the server's traffic
+		up, down = new(atomic.Uint64), new(atomic.Uint64)
+	}
+	if n, err := remote.Write(head); err != nil {
+		remote.Close()
+		conn.Close()
+		return
+	} else {
+		up.Add(uint64(n))
+	}
+	relay(conn, remote, up, down)
 }
 
 func (h *tunHandler) NewPacketConnectionEx(_ context.Context, conn N.PacketConn, _, dst M.Socksaddr, _ N.CloseHandlerFunc) {

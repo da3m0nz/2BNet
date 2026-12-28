@@ -61,6 +61,11 @@ func main() {
 		host, _, _ := net.SplitHostPort(r.RemoteAddr)
 		fmt.Fprintf(w, "fl=1\nip=%s\nloc=XX\n", host)
 	})
+	http.HandleFunc("/list", func(w http.ResponseWriter, r *http.Request) {
+		host, _, _ := net.SplitHostPort(r.RemoteAddr)
+		log.Println("list for", host)
+		fmt.Fprint(w, "# a comment\nads.test\ntracker.test\ncom\nnot a domain\n")
+	})
 	http.HandleFunc("/big", func(w http.ResponseWriter, r *http.Request) {
 		b := make([]byte, 20<<20)
 		rng := rand.NewChaCha8([32]byte{})
@@ -71,6 +76,10 @@ func main() {
 		m := new(dns.Msg).SetReply(q)
 		n := q.Question[0]
 		if n.Qtype == dns.TypeA {
+			if n.Name == "metrics.site.test." { // a tracker behind an alias
+				rr, _ := dns.NewRR(n.Name + " 60 IN CNAME x.tracker.test.")
+				m.Answer = append(m.Answer, rr)
+			}
 			rr, _ := dns.NewRR(n.Name + " 60 IN A 203.0.113.80")
 			m.Answer = append(m.Answer, rr)
 		} else if n.Qtype == dns.TypeAAAA {
@@ -107,5 +116,6 @@ func main() {
 			pc.WriteTo(b[:n], a)
 		}
 	}()
+	go serveTLS("203.0.113.80:443")
 	log.Fatal(http.ListenAndServe(":80", nil))
 }

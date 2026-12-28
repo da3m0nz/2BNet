@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/bits"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/tailscale/wf"
@@ -31,6 +33,7 @@ func wfpRuleID(i int) wf.RuleID {
 // The session is not dynamic, so the rules outlive a crash of this process.
 // They are not persistent either, so a reboot always clears them.
 func wfpUpdate(add func(*wf.Session) error) error {
+	directClear() // its rules live in the sublayer that is replaced here
 	s, err := wf.New(&wf.Options{Name: "2BNet kill switch"})
 	if err != nil {
 		return err
@@ -133,6 +136,55 @@ func killSwitchOn(t *tunDevice, server netip.AddrPort) error {
 }
 
 func killSwitchOff() error { return wfpUpdate(nil) }
+
+// The rules for direct sites belong to a dynamic session, so they disappear
+// together with this process.
+var direct struct {
+	sync.Mutex
+	s     *wf.Session
+	appID string
+	n     uint32
+}
+
+func directClear() {
+	direct.Lock()
+	defer direct.Unlock()
+	if direct.s != nil {
+		direct.s.Close()
+		direct.s = nil
+	}
+}
+
+// directAllow opens the firewall for one address, for this program only.
+func directAllow(ip netip.Addr) error {
+	direct.Lock()
+	defer direct.Unlock()
+	if direct.s == nil {
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		if direct.appID, err = wf.AppID(exe); err != nil {
+			return err
+		}
+		if direct.s, err = wf.New(&wf.Options{Name: "2BNet direct sites", Dynamic: true}); err != nil {
+			return err
+		}
+	}
+	direct.n++
+	return direct.s.AddRule(&wf.Rule{
+		ID:   wf.RuleID{Data1: 0x2b4e6576, Data2: 0x5a1c, Data3: 0x4d07, Data4: [8]byte(binary.BigEndian.AppendUint64(nil, uint64(direct.n)))},
+		Name: "2BNet: direct site", Layer: wf.LayerALEAuthConnectV4, Sublayer: wfpSublayer,
+		Weight: 1000, Action: wf.ActionPermit,
+		Conditions: []*wf.Match{
+			{Field: wf.FieldALEAppID, Op: wf.MatchTypeEqual, Value: direct.appID},
+			{Field: wf.FieldIPProtocol, Op: wf.MatchTypeEqual, Value: wf.IPProtoTCP},
+			{Field: wf.FieldIPRemoteAddress, Op: wf.MatchTypeEqual, Value: ip},
+		},
+	})
+}
+
+func flushDNSCache() { exec.Command("ipconfig", "/flushdns").Run() }
 
 // Windows takes DNS from the tunnel adapter, which sing-tun configures. The
 // kill switch blocks queries through every other adapter.

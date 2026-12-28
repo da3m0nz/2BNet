@@ -27,19 +27,21 @@ type Session struct {
 }
 
 type ConnectParams struct {
-	Profile  string `json:"profile"`
-	IP       string `json:"ip"` // Host, already resolved by the app
-	Port     int    `json:"port"`
-	User     string `json:"user"`
-	Password string `json:"password"`
-	HostKey  string `json:"host_key"` // authorized_keys format, always required
-	DNS      string `json:"dns"`
-	UDPPort  int    `json:"udp_port"` // port of badvpn-udpgw, 0: block UDP
+	Profile  string   `json:"profile"`
+	IP       string   `json:"ip"` // Host, already resolved by the app
+	Port     int      `json:"port"`
+	User     string   `json:"user"`
+	Password string   `json:"password"`
+	HostKey  string   `json:"host_key"` // authorized_keys format, always required
+	DNS      string   `json:"dns"`
+	UDPPort  int      `json:"udp_port"` // port of badvpn-udpgw, 0: block UDP
+	Settings Settings `json:"settings"`
 }
 
 type Command struct {
-	Type    string         `json:"type"` // connect, disconnect, quit
-	Connect *ConnectParams `json:"connect,omitempty"`
+	Type     string         `json:"type"` // connect, disconnect, settings, quit
+	Connect  *ConnectParams `json:"connect,omitempty"`
+	Settings *Settings      `json:"settings,omitempty"`
 }
 
 type Status struct {
@@ -58,6 +60,8 @@ type Status struct {
 	NetPing    int       `json:"net_ping"`    // ms through the tunnel, -1 unknown
 	ExitIP     string    `json:"exit_ip"`
 	ExitLoc    string    `json:"exit_loc"`
+	AdRules    int       `json:"ad_rules"` // size of the loaded ad list, 0: not loaded
+	AdHits     uint64    `json:"ad_hits"`  // names refused in this session
 }
 
 func readSession(path string) (*Session, error) {

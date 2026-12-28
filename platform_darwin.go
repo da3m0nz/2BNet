@@ -23,6 +23,7 @@ const (
 	// macOS's default ruleset evaluates every anchor under com.apple/, so the
 	// main ruleset does not have to be changed.
 	pfAnchor = "com.apple/250.2BNet"
+	pfDirect = "bnet_direct" // table of addresses open to the helper
 )
 
 func run(stdin, name string, args ...string) (string, error) {
@@ -40,6 +41,7 @@ func run(stdin, name string, args ...string) (string, error) {
 // rules load, and a stateful rule would not match its packets mid-stream.
 func pfRules(tunName string, server netip.AddrPort) string {
 	var b strings.Builder
+	b.WriteString("table <" + pfDirect + "> persist\n")
 	b.WriteString("pass quick on lo0 all no state\n")
 	if tunName != "" {
 		fmt.Fprintf(&b, "pass quick on %s all no state\n", tunName)
@@ -50,6 +52,9 @@ func pfRules(tunName string, server netip.AddrPort) string {
 	b.WriteString("pass out quick inet proto udp from any port 68 to any port 67 no state\n")
 	b.WriteString("pass in quick inet proto udp from any port 67 to any port 68 no state\n")
 	b.WriteString("pass in quick inet proto icmp all icmp-type unreach no state\n")
+	// Direct sites, for the helper only: other programs do not run as root.
+	// Stateful, because "user" matches only the side that opens a connection.
+	b.WriteString("pass out quick inet proto tcp from any to <" + pfDirect + "> user root flags S/SA keep state\n")
 	b.WriteString("block drop quick all\n")
 	return b.String()
 }
@@ -62,6 +67,9 @@ func killSwitchOn(t *tunDevice, server netip.AddrPort) error {
 		name = t.name
 	}
 	if _, err := run(pfRules(name, server), "/sbin/pfctl", "-a", pfAnchor, "-f", "-"); err != nil {
+		return err
+	}
+	if _, err := run("", "/sbin/pfctl", "-a", pfAnchor, "-t", pfDirect, "-T", "flush"); err != nil {
 		return err
 	}
 	if _, err := os.Stat(pfTokenFile()); err != nil || !pfEnabled() {
@@ -108,6 +116,19 @@ func killSwitchOff() error {
 		os.Remove(pfTokenFile())
 	}
 	return nil
+}
+
+// directAllow opens the firewall for one address, for the helper only.
+func directAllow(ip netip.Addr) error {
+	_, err := run("", "/sbin/pfctl", "-a", pfAnchor, "-t", pfDirect, "-T", "add", ip.String())
+	return err
+}
+
+func directClear() { run("", "/sbin/pfctl", "-a", pfAnchor, "-t", pfDirect, "-T", "flush") }
+
+func flushDNSCache() {
+	run("", "/usr/bin/dscacheutil", "-flushcache")
+	run("", "/usr/bin/killall", "-HUP", "mDNSResponder")
 }
 
 func dnsBackupFile() string { return filepath.Join(systemStateDir, "dns-backup.json") }

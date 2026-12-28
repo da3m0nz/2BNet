@@ -259,6 +259,17 @@ func checkBypassDNS(ctx context.Context, _ string) Check {
 	return c
 }
 
+// boundDialer connects through one network card, whatever the routes say.
+func boundDialer(i net.Interface) *net.Dialer {
+	return &net.Dialer{Control: func(_, _ string, c syscall.RawConn) error {
+		var serr error
+		if err := c.Control(func(fd uintptr) { serr = bindToInterface(fd, i) }); err != nil {
+			return err
+		}
+		return serr
+	}}
+}
+
 // eachPhysical runs f in parallel with a dialer bound to every network card
 // that is up and has an IPv4 address, except loopback and our own tunnel.
 func eachPhysical[T any](f func(*net.Dialer) T) []T {
@@ -287,13 +298,7 @@ func eachPhysical[T any](f func(*net.Dialer) T) []T {
 			continue
 		}
 		wg.Go(func() {
-			v := f(&net.Dialer{Control: func(_, _ string, c syscall.RawConn) error {
-				var serr error
-				if err := c.Control(func(fd uintptr) { serr = bindToInterface(fd, i) }); err != nil {
-					return err
-				}
-				return serr
-			}})
+			v := f(boundDialer(i))
 			mu.Lock()
 			out = append(out, v)
 			mu.Unlock()

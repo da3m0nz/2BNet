@@ -9,7 +9,7 @@ permissions:
   contents: read
 env:
   GOFLAGS: -tags=with_gvisor
-  DEV_VERSION: 0.3.0
+  DEV_VERSION: 0.4.0
 jobs:
   linux:
     runs-on: ubuntu-latest
@@ -36,6 +36,19 @@ jobs:
           sudo ss -ltnp | grep '127.0.0.1:7301.*badvpn-udpgw'
           sudo bash server/install-udpgw.sh uninstall
           ! sudo ss -ltnp | grep badvpn-udpgw
+  extension:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm install --no-save playwright@1 && npx playwright install --with-deps chromium
+      - name: Time zone, location and language in a real Chromium
+        run: node test/extension.js
+      - name: The location services still answer in the expected form
+        run: |
+          curl -sf https://get.geojs.io/v1/ip/geo.json | jq -e '(.latitude|tonumber) and (.longitude|tonumber) and .timezone and .ip and .country_code' || echo "::warning::geojs.io"
+          curl -sf https://ipwho.is/ | jq -e '.latitude and .longitude and .timezone.id and .ip and .country_code' || echo "::warning::ipwho.is"
+          curl -sf https://ipapi.co/json/ | jq -e '.latitude and .longitude and .timezone and .ip and .country_code' || echo "::warning::ipapi.co"
   windows:
     runs-on: windows-latest
     timeout-minutes: 15
@@ -59,7 +72,7 @@ jobs:
       - name: Adapter, routes, DNS and kill switch on real macOS
         run: go test -c -o t.test . && sudo BNET_SYSTEM_TEST=1 ./t.test -test.v
   package-windows:
-    needs: [linux, windows]
+    needs: [linux, extension, windows]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -73,7 +86,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: 2BNet-windows, path: "dist/*.exe", if-no-files-found: error }
   package-mac:
-    needs: [linux, mac]
+    needs: [linux, extension, mac]
     runs-on: macos-15-intel
     timeout-minutes: 15
     steps:

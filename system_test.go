@@ -63,6 +63,11 @@ func systemLeakTest(t *testing.T, server netip.AddrPort) {
 		}
 	}
 
+	outside, err := net.Dial("tcp4", "1.0.0.1:80") // tells which network card is in use
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside.Close()
 	if err := killSwitchOn(nil, server); err != nil {
 		t.Fatal("kill switch without tunnel: ", err)
 	}
@@ -74,8 +79,9 @@ func systemLeakTest(t *testing.T, server netip.AddrPort) {
 		t.Error("UDP leak with kill switch only")
 	}
 
-	resolver, _ := newTunnelDNS("192.0.2.53", up)
-	h := &tunHandler{dial: up, dns: resolver}
+	feat := newFeatures()
+	resolver, _ := newTunnelDNS("192.0.2.53", up, feat)
+	h := &tunHandler{dial: up, dns: resolver, feat: feat}
 	dev, err := openTun(server.Addr(), "1.1.1.1", h)
 	if err != nil {
 		t.Fatal(err)
@@ -111,6 +117,39 @@ func systemLeakTest(t *testing.T, server netip.AddrPort) {
 		if c.Name != "ip" && c.Result != checkPass {
 			t.Errorf("leak test %s: %s %s", c.Name, c.Result, c.Detail)
 		}
+	}
+	// A direct site, on an address that a site in the tunnel shares.
+	h.useInterfaceOf(outside.LocalAddr())
+	if h.physical.Load() == nil {
+		t.Error("network card not found")
+	}
+	feat.apply(Settings{DirectOn: true, Direct: []string{"direct.example"}})
+	site := func(host string) string {
+		out, _ := exec.Command("curl", "-s", "-i", "-m", "8", "-H", "Host: "+host, "http://1.0.0.1/").CombinedOutput()
+		return string(out)
+	}
+	if out := site("direct.example"); !strings.Contains(out, marker) {
+		t.Errorf("direct before its address is known: %q", out)
+	}
+	rr, _ := dns.NewRR("direct.example. 60 IN A 1.0.0.1")
+	feat.learn(&dns.Msg{Answer: []dns.RR{rr}})
+	if !feat.maybeDirect(netip.MustParseAddr("1.0.0.1")) {
+		t.Error("the firewall could not be opened for a direct site")
+	}
+	if out := site("direct.example"); !strings.Contains(out, "HTTP/") || strings.Contains(out, marker) {
+		t.Errorf("a direct site is not reached directly: %q", out)
+	}
+	if out := site("other.example"); !strings.Contains(out, marker) {
+		t.Errorf("another site on the same address left the tunnel: %q", out)
+	}
+	feat.apply(Settings{})
+	flushDNSCache()
+	if out := site("direct.example"); !strings.Contains(out, marker) {
+		t.Errorf("direct sites are off, but one still goes directly: %q", out)
+	}
+	if c, err := boundDialer(*h.physical.Load()).Dial("tcp4", "1.0.0.1:80"); err == nil {
+		c.Close()
+		t.Error("the firewall stays open after direct sites are switched off")
 	}
 	// UDP through a relay that echoes: only the tunnel can answer here.
 	g, err := dialUDPGateway(context.Background(), fakeRelay(t), 1, &h.up, &h.down)

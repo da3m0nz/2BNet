@@ -102,6 +102,10 @@ func serveApp(sessionFile string, ctl *controller) (quit bool, err error) {
 			if cmd.Connect != nil {
 				ctl.connect(*cmd.Connect)
 			}
+		case "settings":
+			if cmd.Settings != nil {
+				ctl.applySettings(*cmd.Settings)
+			}
 		case "disconnect":
 			ctl.disconnect()
 		case "quit":

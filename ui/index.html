@@ -53,6 +53,25 @@
     <ul id="checks" class="checks"></ul>
   </section>
 
+  <section class="card" id="features">
+    <h2>امکانات</h2>
+    <ul class="features">
+      <li>
+        <label class="switch"><input id="adblock" type="checkbox"><span><span>حذف تبلیغات و ردیاب‌ها</span><span id="adinfo" class="sub"></span></span></label>
+        <button id="adedit" class="small">استثناها</button>
+      </li>
+      <li>
+        <label class="switch"><input id="directon" type="checkbox"><span><span>سایت‌های بدون تونل</span><span id="directinfo" class="sub"></span></span></label>
+        <button id="directedit" class="small">سایت‌ها</button>
+      </li>
+      <li>
+        <span class="switch"><span><span>هماهنگی مکان مرورگر</span><span class="sub">مکان و ساعت مرورگر مثل سرور، با افزونه</span></span></span>
+        <button id="extension" class="small">نصب</button>
+      </li>
+    </ul>
+    <p id="ferror" class="fielderror" role="alert" hidden></p>
+  </section>
+
   <section class="card" id="servers">
     <div class="cardhead">
       <h2>سرورها</h2>
@@ -101,6 +120,18 @@
       <button id="save" class="primary" type="submit">ذخیره</button>
       <button id="ecancel" class="secondary" type="button">انصراف</button>
       <button id="delete" class="secondary danger" type="button">حذف</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="domains">
+  <form id="dform" method="dialog" autocomplete="off">
+    <h2 id="domtitle"></h2>
+    <p id="domtext"></p>
+    <label>هر سایت در یک خط<textarea id="domlist" dir="ltr" rows="7" spellcheck="false" autocapitalize="off"></textarea></label>
+    <p id="domerror" class="fielderror" role="alert" hidden></p>
+    <div class="actions">
+      <button id="domsave" class="primary" type="submit">ذخیره</button>
+      <button id="domcancel" class="secondary" type="button">انصراف</button>
     </div>
   </form>
 </dialog>

@@ -64,6 +64,7 @@ async function api(path, body) {
 function message(e) {
   if (e.error === "session") return "این صفحه منقضی شده است. برنامه را دوباره باز کنید.";
   if (e.error === "input") return inputErrors[e.detail] || "مقدار واردشده درست نیست.";
+  if (e.error === "domain") return /^\d+$/.test(e.detail) ? "حداکثر ۱۰۰۰ سایت می‌توانید وارد کنید." : `این نام سایت درست نیست: ${e.detail}`;
   if (!e.error) return "ارتباط با برنامه قطع شد.";
   const text = errors[e.error] || errors.unknown;
   return ["firewall", "tun", "unknown", "keychain"].includes(e.error) && e.detail ? `${text} (${e.detail})` : text;
@@ -108,7 +109,8 @@ function render(v) {
   }
   const [title, hint] = states[state];
   $("state").textContent = title;
-  $("hint").textContent = hint;
+  const direct = v.settings.direct_on && (v.settings.direct || []).length;
+  $("hint").textContent = state === "connected" && direct ? "ترافیک سیستم از سرور شما می‌گذرد، به جز سایت‌های بدون تونل." : hint;
   $("dot").className = "dot " + state;
 
   const active = state === "connected" || state === "connecting" || state === "reconnecting";
@@ -147,9 +149,72 @@ function render(v) {
     }
   }
 
+  renderFeatures(v);
   renderList(v, active);
   view = v;
 }
+
+let saving = false;
+function renderFeatures(v) {
+  const f = v.settings, s = v.status, connected = state === "connected";
+  if (!saving) { $("adblock").checked = f.ad_block; $("directon").checked = f.direct_on; }
+  $("adinfo").textContent = !f.ad_block ? "در همه‌ی برنامه‌ها، نه فقط مرورگر"
+    : !connected ? "بعد از اتصال فعال می‌شود"
+    : !s.ad_rules ? "در حال گرفتن فهرست تبلیغات" : `${fa(s.ad_hits)} درخواست در این اتصال بسته شد`;
+  const n = (f.direct || []).length;
+  $("directinfo").textContent = !n ? "سایتی انتخاب نشده است" : `${fa(n)} مورد${f.direct_on ? "، IP واقعی شما را می‌بینند" : ""}`;
+}
+
+async function saveSettings(change) {
+  saving = true;
+  $("ferror").hidden = true;
+  try { await api("settings", { ...view.settings, ...change }); }
+  finally { saving = false; await refresh(); }
+}
+const toggle = async change => {
+  try { await saveSettings(change); } catch (e) { $("ferror").hidden = false; $("ferror").textContent = message(e); }
+};
+$("adblock").onchange = e => toggle({ ad_block: e.target.checked });
+$("directon").onchange = e => {
+  if (e.target.checked && !(view.settings.direct || []).length) { e.target.checked = false; editDomains("direct"); return; }
+  toggle({ direct_on: e.target.checked });
+};
+
+let domainKind = "";
+function editDomains(kind) {
+  domainKind = kind;
+  const direct = kind === "direct";
+  $("domtitle").textContent = direct ? "سایت‌های بدون تونل" : "استثناهای حذف تبلیغات";
+  $("domtext").textContent = direct
+    ? "این سایت‌ها مستقیم باز می‌شوند و IP واقعی شما را می‌بینند. مناسب سایت‌هایی که از خارج باز نمی‌شوند. برای همه‌ی سایت‌های ایرانی بنویسید ir."
+    : "اگر سایتی با حذف تبلیغات درست کار نکرد، نامش را اینجا بنویسید.";
+  $("domlist").value = (view.settings[kind] || []).join("\n");
+  $("domlist").placeholder = direct ? "bank.ir" : "example.com";
+  $("domerror").hidden = true;
+  $("domains").showModal();
+}
+$("adedit").onclick = () => editDomains("ad_allow");
+$("directedit").onclick = () => editDomains("direct");
+$("domcancel").onclick = () => $("domains").close();
+$("dform").onsubmit = async e => {
+  e.preventDefault();
+  $("domsave").disabled = true;
+  const list = $("domlist").value.split(/[\s,،]+/).filter(Boolean);
+  const change = { [domainKind]: list };
+  // Entering the first sites means they should be used.
+  if (domainKind === "direct") change.direct_on = list.length > 0 && (view.settings.direct_on || !(view.settings.direct || []).length);
+  try { await saveSettings(change); $("domains").close(); }
+  catch (err) { $("domerror").hidden = false; $("domerror").textContent = message(err); }
+  $("domsave").disabled = false;
+};
+$("extension").onclick = async () => {
+  try {
+    const { path } = await api("extension", {});
+    if (await ask("نصب افزونه‌ی مرورگر", "در Chrome یا Edge صفحه‌ی افزونه‌ها (chrome://extensions) را باز کنید، Developer mode را روشن کنید، Load unpacked را بزنید و این پوشه را انتخاب کنید. پوشه را پاک نکنید.", "کپی مسیر", path)) {
+      await navigator.clipboard.writeText(path);
+    }
+  } catch (e) { $("ferror").hidden = false; $("ferror").textContent = message(e); }
+};
 
 function renderLeak(v) {
   const l = v.leak, s = v.status;

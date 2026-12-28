@@ -39,13 +39,14 @@ type tunnelDNS struct {
 	server string // IP
 	doh    string // empty: plain DNS over TCP, still inside the tunnel
 	dial   dialFunc
+	feat   *features
 	http   *http.Client
 
 	mu    sync.Mutex
 	cache map[dns.Question]cachedReply
 }
 
-func newTunnelDNS(server string, dial dialFunc) (*tunnelDNS, error) {
+func newTunnelDNS(server string, dial dialFunc, feat *features) (*tunnelDNS, error) {
 	ip, err := netip.ParseAddr(server)
 	if err != nil || !ip.Is4() {
 		return nil, coded(errInput, fmt.Errorf("invalid DNS server %q", server))
@@ -54,6 +55,7 @@ func newTunnelDNS(server string, dial dialFunc) (*tunnelDNS, error) {
 		server: server,
 		doh:    dohServers[server],
 		dial:   dial,
+		feat:   feat,
 		http: &http.Client{
 			Timeout: 10 * time.Second,
 			Transport: &http.Transport{
@@ -84,20 +86,46 @@ func (d *tunnelDNS) handle(ctx context.Context, q *dns.Msg) *dns.Msg {
 	if m := answerDNSCheck(q); m != nil {
 		return m
 	}
+	if d.feat.refuse(question.Name) {
+		return reply.SetRcode(q, dns.RcodeNameError)
+	}
+	direct := d.feat.isDirect(question.Name)
+	if direct && (question.Qtype == dns.TypeHTTPS || question.Qtype == dns.TypeSVCB) {
+		// These can turn on encryption of the site's name, which hides that
+		// the connection belongs to a direct site.
+		reply.SetReply(q)
+		reply.RecursionAvailable = true
+		return reply
+	}
+	m, err := d.resolve(ctx, q, question)
+	if err != nil {
+		return reply.SetRcode(q, dns.RcodeServerFailure)
+	}
+	if d.feat.cloaked(question.Name, m) {
+		return reply.SetRcode(q, dns.RcodeNameError)
+	}
+	if direct {
+		d.feat.learn(m)
+	}
+	return m
+}
+
+// resolve asks the cache, then the DNS server.
+func (d *tunnelDNS) resolve(ctx context.Context, q *dns.Msg, question dns.Question) (*dns.Msg, error) {
 	key := question
 	key.Name = strings.ToLower(key.Name)
 	if m := d.lookup(key); m != nil {
 		m.Id = q.Id
 		m.Question = q.Question
-		return m
+		return m, nil
 	}
 	m, err := d.exchange(ctx, q)
 	if err != nil {
-		return reply.SetRcode(q, dns.RcodeServerFailure)
+		return nil, err
 	}
 	d.store(key, m)
 	m.Id = q.Id
-	return m
+	return m, nil
 }
 
 func (d *tunnelDNS) exchange(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {

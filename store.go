@@ -43,6 +43,7 @@ func (p *Profile) udpPort() int {
 type profileStore struct {
 	Active   string    `json:"active"`
 	Profiles []Profile `json:"profiles"`
+	Settings Settings  `json:"settings"`
 }
 
 func (s *profileStore) index(id string) int {
@@ -57,7 +58,7 @@ func (s *profileStore) get(id string) (Profile, bool) {
 }
 
 func (s *profileStore) clone() profileStore {
-	return profileStore{s.Active, slices.Clone(s.Profiles)}
+	return profileStore{s.Active, slices.Clone(s.Profiles), s.Settings}
 }
 
 func newProfileID() string { return rand.Text()[:12] }
@@ -90,7 +91,7 @@ func migrateProfile(dir string) (profileStore, error) {
 		return s, nil
 	}
 	p.ID, p.Name = newProfileID(), p.Host
-	s = profileStore{p.ID, []Profile{p}}
+	s = profileStore{Active: p.ID, Profiles: []Profile{p}}
 	account := fmt.Sprintf("%s@%s:%d", p.User, p.Host, p.Port)
 	if pw, err := keyring.Get(keyringService, account); err == nil {
 		if keyring.Set(keyringService, p.ID, pw) == nil {

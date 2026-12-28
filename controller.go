@@ -30,10 +30,11 @@ type controller struct {
 	mu      sync.Mutex
 	status  Status
 	handler *tunHandler
+	feat    *features
 }
 
 func newController() *controller {
-	c := &controller{}
+	c := &controller{feat: newFeatures()}
 	c.setState(StateIdle, nil)
 	if isLocked() {
 		c.setState(StateBlocked, nil)
@@ -69,7 +70,20 @@ func (c *controller) snapshot() Status {
 	if c.handler != nil {
 		s.Up, s.Down = c.handler.up.Load(), c.handler.down.Load()
 	}
+	s.AdRules, s.AdHits = c.feat.rules(), c.feat.hits.Load()
 	return s
+}
+
+// applySettings takes effect at once for new lookups and connections.
+func (c *controller) applySettings(s Settings) {
+	c.feat.apply(s)
+	c.mu.Lock()
+	h := c.handler
+	c.mu.Unlock()
+	if h != nil {
+		h.reset()
+		flushDNSCache()
+	}
 }
 
 func (c *controller) connect(p ConnectParams) {
@@ -78,6 +92,7 @@ func (c *controller) connect(p ConnectParams) {
 	c.stopRun() // an active kill switch stays up while switching
 	ctx, cancel := context.WithCancel(context.Background())
 	c.cancel, c.done = cancel, make(chan struct{})
+	c.feat.apply(p.Settings)
 	c.setState(StateConnecting, nil)
 	c.mu.Lock()
 	c.status.Profile, c.status.Session, c.handler = p.Profile, rand.Text(), nil
@@ -155,7 +170,7 @@ func (c *controller) run(ctx context.Context, p *ConnectParams) error {
 	defer func() { client.Close() }()
 
 	pool := newSSHPool()
-	resolver, err := newTunnelDNS(p.DNS, pool.DialContext)
+	resolver, err := newTunnelDNS(p.DNS, pool.DialContext, c.feat)
 	if err != nil {
 		return err
 	}
@@ -165,7 +180,7 @@ func (c *controller) run(ctx context.Context, p *ConnectParams) error {
 	pool.set(client)
 	defer pool.set(nil)
 
-	h := &tunHandler{dial: pool.DialContext, dns: resolver}
+	h := &tunHandler{dial: pool.DialContext, dns: resolver, feat: c.feat}
 	dev, err := openTun(ip, p.DNS, h)
 	if err != nil {
 		return err
@@ -181,6 +196,7 @@ func (c *controller) run(ctx context.Context, p *ConnectParams) error {
 	if err := enableKillSwitch(dev, server); err != nil {
 		return err
 	}
+	c.feat.newSession()
 	if err := dev.start(); err != nil {
 		if !wasLocked && killSwitchOff() == nil {
 			markLocked(false)
@@ -191,8 +207,10 @@ func (c *controller) run(ctx context.Context, p *ConnectParams) error {
 	c.handler = h
 	c.mu.Unlock()
 	go c.measureRate(ctx, h)
+	go c.feat.keepBlocklist(ctx, pool.DialContext)
 
 	for {
+		h.useInterfaceOf(client.LocalAddr())
 		c.setState(StateConnected, nil)
 		sctx, cancel := context.WithCancel(ctx)
 		if p.UDPPort != 0 {

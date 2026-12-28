@@ -38,16 +38,27 @@ func killSwitchOn(t *tunDevice, server netip.AddrPort) error {
 table inet bnet
 delete table inet bnet
 table inet bnet {
+  set direct { type ipv4_addr; }
   chain out {
     type filter hook output priority 0; policy drop;
     oifname "lo" accept
     %s
     ip daddr %s tcp dport %d accept
+    meta skuid 0 meta l4proto tcp ip daddr @direct accept
   }
 }`, tunRule, server.Addr(), server.Port()))
 }
 
 func killSwitchOff() error { return nft("table inet bnet\ndelete table inet bnet") }
+
+// directAllow opens the firewall for one address, for the helper only.
+func directAllow(ip netip.Addr) error {
+	return nft(fmt.Sprintf("add element inet bnet direct { %s }", ip))
+}
+
+func directClear() { nft("flush set inet bnet direct") }
+
+func flushDNSCache() {}
 
 func systemDNSSet(string) error { return nil }
 func systemDNSRestore()         {}
