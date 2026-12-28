@@ -2,11 +2,13 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"io"
 	"net"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,6 +21,7 @@ func fakeRelay(t *testing.T) (dial dialFunc) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { l.Close() })
+	var clients sync.Map
 	go func() {
 		for {
 			c, err := l.Accept()
@@ -27,7 +30,8 @@ func fakeRelay(t *testing.T) (dial dialFunc) {
 			}
 			go func() {
 				defer c.Close()
-				r := bufio.NewReader(c)
+				seen := &bytes.Buffer{} // everything received, to explain a bad frame
+				r := bufio.NewReader(io.TeeReader(c, seen))
 				for {
 					var n [2]byte
 					if _, err := io.ReadFull(r, n[:]); err != nil {
@@ -36,6 +40,13 @@ func fakeRelay(t *testing.T) (dial dialFunc) {
 					b := make([]byte, 2+int(binary.LittleEndian.Uint16(n[:])))
 					copy(b, n[:])
 					if _, err := io.ReadFull(r, b[2:]); err != nil {
+						return
+					}
+					if len(b) < 5 {
+						_, ours := clients.Load(c.RemoteAddr().String())
+						all := seen.Bytes()
+						t.Errorf("bad frame from %v (our client: %v), %d bytes: %x ... %x", c.RemoteAddr(), ours,
+							len(all), all[:min(200, len(all))], all[max(0, len(all)-200):])
 						return
 					}
 					if b[2]&udpgwKeepalive == 0 {
@@ -47,7 +58,11 @@ func fakeRelay(t *testing.T) (dial dialFunc) {
 		}
 	}()
 	return func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "tcp", l.Addr().String())
+		c, err := (&net.Dialer{}).DialContext(ctx, "tcp", l.Addr().String())
+		if err == nil {
+			clients.Store(c.LocalAddr().String(), true)
+		}
+		return c, err
 	}
 }
 

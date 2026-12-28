@@ -55,6 +55,7 @@ jobs:
       - uses: actions/setup-go@v5
         with: { go-version-file: go.mod }
       - run: go vet .
+      - run: go test -run UDPGateway -count=100 .
       - name: Adapter, routes, DNS and kill switch on real macOS
         run: go test -c -o t.test . && sudo BNET_SYSTEM_TEST=1 ./t.test -test.v
   package-windows:
