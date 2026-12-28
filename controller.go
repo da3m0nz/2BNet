@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -77,6 +78,9 @@ func (c *controller) connect(p ConnectParams) {
 	ctx, cancel := context.WithCancel(context.Background())
 	c.cancel, c.done = cancel, make(chan struct{})
 	c.setState(StateConnecting, nil)
+	c.mu.Lock()
+	c.status.Profile, c.status.Session, c.handler = p.Profile, rand.Text(), nil
+	c.mu.Unlock()
 	go func() {
 		defer close(c.done)
 		err := c.run(ctx, &p)
@@ -133,9 +137,9 @@ func enableKillSwitch(t *tunDevice, server netip.AddrPort) error {
 }
 
 func (c *controller) run(ctx context.Context, p *ConnectParams) error {
-	ip, err := resolveServer(ctx, p.Host)
-	if err != nil {
-		return err
+	ip, err := netip.ParseAddr(p.IP)
+	if err != nil || !ip.Is4() {
+		return coded(errInput, errors.New("host"))
 	}
 	server := netip.AddrPortFrom(ip, uint16(p.Port))
 	if isLocked() {
@@ -185,6 +189,7 @@ func (c *controller) run(ctx context.Context, p *ConnectParams) error {
 	c.mu.Lock()
 	c.handler = h
 	c.mu.Unlock()
+	go c.measureRate(ctx, h)
 
 	for {
 		c.setState(StateConnected, nil)
@@ -204,6 +209,32 @@ func (c *controller) run(ctx context.Context, p *ConnectParams) error {
 		}
 		client = next
 		pool.set(client)
+	}
+}
+
+// measureRate keeps the current speed, averaged over the last two seconds.
+func (c *controller) measureRate(ctx context.Context, h *tunHandler) {
+	type sample struct {
+		at       time.Time
+		up, down uint64
+	}
+	last := []sample{{time.Now(), 0, 0}}
+	for {
+		sleep(ctx, time.Second)
+		if ctx.Err() != nil {
+			c.update(func(s *Status) { s.UpRate, s.DownRate = 0, 0 })
+			return
+		}
+		now := sample{time.Now(), h.up.Load(), h.down.Load()}
+		first := last[0]
+		secs := now.at.Sub(first.at).Seconds()
+		c.update(func(s *Status) {
+			s.UpRate = uint64(float64(now.up-first.up) / secs)
+			s.DownRate = uint64(float64(now.down-first.down) / secs)
+		})
+		if last = append(last, now); len(last) > 2 {
+			last = last[1:]
+		}
 	}
 }
 

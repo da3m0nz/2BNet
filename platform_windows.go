@@ -3,6 +3,8 @@ package main
 import (
 	"errors"
 	"fmt"
+	"math/bits"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -166,4 +168,9 @@ func openUI(url string) error {
 		}
 	}
 	return exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
+}
+
+func bindToInterface(fd uintptr, i net.Interface) error {
+	const ipUnicastIf = 31 // takes the index in network byte order
+	return windows.SetsockoptInt(windows.Handle(fd), windows.IPPROTO_IP, ipUnicastIf, int(int32(bits.ReverseBytes32(uint32(i.Index)))))
 }

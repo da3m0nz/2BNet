@@ -81,6 +81,9 @@ func (d *tunnelDNS) handle(ctx context.Context, q *dns.Msg) *dns.Msg {
 		reply.RecursionAvailable = true
 		return reply
 	}
+	if m := answerDNSCheck(q); m != nil {
+		return m
+	}
 	key := question
 	key.Name = strings.ToLower(key.Name)
 	if m := d.lookup(key); m != nil {

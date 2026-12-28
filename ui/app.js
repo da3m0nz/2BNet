@@ -19,14 +19,39 @@ const errors = {
   tun: "ساخت کارت شبکه‌ی مجازی ناموفق بود.",
   admin: "اجازه‌ی مدیر سیستم داده نشد یا سرویس برنامه اجرا نشد.",
   keychain: "ذخیره یا خواندن رمز از محل امن سیستم ناموفق بود.",
+  busy: "این کار هنگام اتصال ممکن نیست. اول اتصال را قطع کنید.",
   unknown: "خطای ناشناخته.",
 };
 const inputErrors = {
   host: "آدرس سرور درست نیست.", port: "پورت باید بین ۱ تا ۶۵۵۳۵ باشد.",
   user: "نام کاربری را وارد کنید.", password: "رمز عبور را وارد کنید.", dns: "آدرس DNS درست نیست.",
+  name: "نام خیلی طولانی است.", profile: "اول یک سرور اضافه یا انتخاب کنید.",
 };
 
-let state = "", loaded = false, busy = false, gone = false, localError = "", history = [], lastPingShown = 0;
+const checkNames = {
+  ip: "IP عمومی برنامه‌ها", dns: "DNS سیستم", ipv6: "IPv6", udp: "UDP", bypass: "دور زدن تونل با کارت شبکه",
+  bypass_dns: "DNS از کارت شبکه", webrtc: "WebRTC مرورگر",
+};
+const checkTexts = {
+  pass: { ip: "همان IP سرور", dns: "از داخل تونل", ipv6: "بسته", udp: "بسته", bypass: "بسته", bypass_dns: "بسته", webrtc: "IP دیده نشد" },
+  fail: { ip: "IP دیگری دیده شد", dns: "بیرون از تونل", ipv6: "باز است", udp: "باز است", bypass: "باز است", bypass_dns: "باز است", webrtc: "IP دیده شد" },
+};
+const icons = {
+  pass: "M20 6 9 17l-5-5", fail: "M18 6 6 18M6 6l12 12", unknown: "M5 12h14",
+  edit: "M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z",
+};
+const icon = d => {
+  const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  s.setAttribute("viewBox", "0 0 24 24");
+  const p = document.createElementNS(s.namespaceURI, "path");
+  p.setAttribute("d", d);
+  s.append(p);
+  return s;
+};
+const el = (tag, cls, ...kids) => { const e = document.createElement(tag); e.className = cls; e.append(...kids); return e; };
+
+let view = null, editing = "", pings = {}, listKey = "", leakKey = "", rtcKey = "", rtc = null;
+let state = "", busy = false, gone = false, localError = "", history = [], lastPingShown = 0;
 
 async function api(path, body) {
   const r = await fetch("/api/" + path, body === undefined ? {} : { method: "POST", body: JSON.stringify(body) });
@@ -64,6 +89,7 @@ const bytes = n => {
   while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
   return `${fa(n)} ${units[i]}`;
 };
+const total = t => t.up + t.down;
 const pingText = v => v < 0 ? "نامشخص" : `${fa(v)} میلی‌ثانیه`;
 const duration = since => {
   const s = Math.max(0, Math.floor((Date.now() - new Date(since)) / 1000));
@@ -76,9 +102,9 @@ function render(v) {
   if (s.state !== state) {
     if (s.state === "connected") history = [];
     state = s.state;
-    const icon = state === "connected" ? "icon-on.svg" : "icon-off.svg";
-    $("logo").src = icon;
-    $("favicon").href = icon;
+    const logo = state === "connected" ? "icon-on.svg" : "icon-off.svg";
+    $("logo").src = logo;
+    $("favicon").href = logo;
   }
   const [title, hint] = states[state];
   $("state").textContent = title;
@@ -87,7 +113,7 @@ function render(v) {
 
   const active = state === "connected" || state === "connecting" || state === "reconnecting";
   $("main").textContent = state === "connected" ? "قطع اتصال" : active ? "لغو" : state === "blocked" ? "اتصال دوباره" : "اتصال";
-  $("main").disabled = busy;
+  $("main").disabled = busy || (!active && !v.active);
   const second = s.error === "hostkey" ? "پذیرفتن کلید جدید" : state === "blocked" ? "باز کردن اینترنت" : "";
   $("second").hidden = !second;
   $("second").textContent = second;
@@ -99,37 +125,106 @@ function render(v) {
   $("error").textContent = err;
 
   $("live").hidden = state !== "connected";
-  $("form").hidden = state === "connected";
+  $("leak").hidden = state !== "connected";
   if (state === "connected") {
     $("ip").textContent = s.exit_ip ? s.exit_ip + (s.exit_loc ? ` (${s.exit_loc})` : "") : "…";
-    $("verified").textContent = { ok: "از تونل می‌گذرد", fail: "تأیید نشد" }[v.verified] || "در حال بررسی";
+    $("downrate").textContent = bytes(s.down_rate) + " در ثانیه";
+    $("uprate").textContent = bytes(s.up_rate) + " در ثانیه";
+    $("used").textContent = `${bytes(s.down)} دانلود، ${bytes(s.up)} آپلود`;
     $("sping").textContent = pingText(s.server_ping);
     $("nping").textContent = pingText(s.net_ping);
-    $("down").textContent = bytes(s.down);
-    $("up").textContent = bytes(s.up);
     $("time").textContent = duration(s.since);
+    renderLeak(v);
     if (s.server_ping >= 0 && Date.now() - lastPingShown > 4500) {
       lastPingShown = Date.now();
       history = [...history, s.server_ping].slice(-60);
+      $("chart").style.visibility = history.length > 2 ? "" : "hidden";
       const max = Math.max(...history, 10) * 1.1;
       $("chart").firstElementChild.setAttribute("points", history.map((p, i) => `${i * 300 / 59},${38 - p / max * 36}`).join(" "));
     }
   }
 
-  for (const el of $("form").querySelectorAll("input, select")) el.disabled = active || busy;
-  if (!loaded) {
-    loaded = true;
-    const p = v.profile;
-    $("host").value = p.host;
-    $("port").value = p.port;
-    $("user").value = p.user;
-    $("password").placeholder = p.host ? "ذخیره شده" : "";
-    const known = [...$("dns").options].some(o => o.value === p.dns);
-    $("dns").value = known ? p.dns : "custom";
-    $("dnsip").value = known ? "" : p.dns;
-    $("customdns").hidden = known;
-  }
+  renderList(v, active);
+  view = v;
 }
+
+function renderLeak(v) {
+  const l = v.leak, s = v.status;
+  // The browser part has to run here, because only a browser has WebRTC.
+  const key = `${s.session} ${s.exit_ip} ${l.at}`;
+  if (l.checks && key !== rtcKey) { rtcKey = key; rtc = null; webrtc(s.exit_ip).then(c => { if (rtcKey === key) rtc = c; }); }
+  const running = l.running || !l.checks || !rtc;
+  $("leakrun").disabled = running;
+  const checks = running ? [] : [...l.checks, rtc];
+  const has = x => checks.some(c => c.result === x);
+  $("leaksum").textContent = running ? "در حال بررسی مسیرهای نشت"
+    : has("fail") ? "نشت پیدا شد. تا برطرف شدن آن به این اتصال اعتماد نکنید."
+    : has("unknown") ? "نشتی دیده نشد، ولی بعضی موارد بررسی نشدند." : "نشتی پیدا نشد.";
+  const k = JSON.stringify(checks);
+  if (k === leakKey) return;
+  leakKey = k;
+  $("checks").replaceChildren(...checks.map(c => {
+    let text = c.result === "unknown" ? "بررسی نشد" : checkTexts[c.result][c.name];
+    if (c.result === "fail" && c.detail) text += ` (${c.detail})`;
+    return el("li", c.result, icon(icons[c.result]), el("span", "name", checkNames[c.name]), el("span", "value", text));
+  }));
+}
+
+// Collects the addresses that any web page could learn through WebRTC.
+async function webrtc(exitIP) {
+  const c = { name: "webrtc", result: "pass" };
+  if (!window.RTCPeerConnection) return c;
+  try {
+    const pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.cloudflare.com:3478" }] });
+    pc.createDataChannel("");
+    pc.onicecandidate = e => {
+      const ip = e.candidate && e.candidate.type === "srflx" && e.candidate.address;
+      if (ip && ip !== exitIP) { c.result = "fail"; c.detail = ip; }
+    };
+    await pc.setLocalDescription(await pc.createOffer());
+    await new Promise(r => setTimeout(r, 4000));
+    pc.close();
+  } catch { c.result = "unknown"; }
+  return c;
+}
+
+function renderList(v, active) {
+  const inUse = active ? v.status.profile : "";
+  $("empty").hidden = v.profiles.length > 0;
+  $("pingall").hidden = state !== "idle" || !v.profiles.length;
+  const key = JSON.stringify([v.profiles, v.active, inUse, state, busy, pings]);
+  if (key === listKey) return;
+  listKey = key;
+  const focused = document.activeElement && document.activeElement.dataset.key;
+  $("list").replaceChildren(...v.profiles.map(p => {
+    const current = inUse ? p.id === inUse : p.id === v.active;
+    const usage = total(p.month) ? `امروز ${bytes(total(p.today))}، ۳۰ روز اخیر ${bytes(total(p.month))}` : "";
+    const pick = el("button", "pick", el("span", "mark"),
+      el("span", "text", el("span", "", p.name), el("span", "sub", p.name === p.host ? p.user : p.host), ...(usage ? [el("span", "sub", usage)] : [])),
+      el("span", "ping", state === "idle" ? pings[p.id] || "" : ""));
+    pick.dataset.key = "p" + p.id;
+    pick.setAttribute("aria-pressed", current);
+    pick.disabled = busy || state === "connecting";
+    pick.onclick = () => choose(p, inUse);
+    const edit = el("button", "icon", icon(icons.edit));
+    edit.dataset.key = "e" + p.id;
+    edit.title = "ویرایش";
+    edit.setAttribute("aria-label", `ویرایش ${p.name}`);
+    edit.hidden = p.id === inUse;
+    edit.onclick = () => openEditor(p);
+    return el("li", (current ? "active" : "") + (p.id === inUse && state === "connected" ? " live" : ""), pick, edit);
+  }));
+  if (focused) for (const b of $("list").querySelectorAll("button")) if (b.dataset.key === focused) b.focus();
+}
+
+const choose = (p, inUse) => {
+  if (p.id === inUse) return;
+  act(async () => {
+    if (inUse && !await ask(`رفتن به ${p.name}`, "تا وصل شدن به سرور جدید، اینترنت بسته می‌ماند و چیزی نشت نمی‌کند.", "تعویض سرور")) return;
+    await api("select", { id: p.id });
+    if (inUse) await connect();
+  });
+};
 
 async function refresh() {
   if (gone) return;
@@ -153,12 +248,6 @@ async function act(f) {
 const latin = s => s.trim().replace(/[۰-۹]/g, d => d.charCodeAt(0) - 0x6F0).replace(/[٠-٩]/g, d => d.charCodeAt(0) - 0x660);
 
 async function connect() {
-  await api("profile", {
-    host: latin($("host").value), port: Number(latin($("port").value)) || 0, user: $("user").value, password: $("password").value,
-    dns: $("dns").value === "custom" ? latin($("dnsip").value) : $("dns").value,
-  });
-  $("password").value = "";
-  $("password").placeholder = "ذخیره شده";
   const r = await api("connect", {});
   if (!r.trust) return;
   const yes = await ask("اولین اتصال به این سرور",
@@ -179,20 +268,69 @@ $("second").onclick = () => act(async () => {
     await api("disconnect", {});
   }
 });
-$("form").onsubmit = e => { e.preventDefault(); if (!$("main").disabled) $("main").click(); };
-$("dns").onchange = () => { $("customdns").hidden = $("dns").value !== "custom"; };
+$("leakrun").onclick = () => act(() => api("leaktest", {}));
 
-$("ping").onclick = async () => {
-  $("ping").disabled = true;
-  $("pingresult").textContent = "در حال اندازه‌گیری";
+$("pingall").onclick = async () => {
+  $("pingall").disabled = true;
+  await Promise.all(view.profiles.map(async p => {
+    try {
+      pings[p.id] = "…";
+      const r = await api("ping", { host: p.host, port: p.port });
+      pings[p.id] = r.recv === 0 ? "بی‌پاسخ" : `${fa(r.avg)} میلی‌ثانیه`;
+    } catch (e) {
+      pings[p.id] = e.error === "cooldown" ? "کمی صبر کنید" : "خطا";
+    }
+    renderList(view, false);
+  }));
+  $("pingall").disabled = false;
+};
+
+// ---- editor ----
+
+function openEditor(p) {
+  editing = p ? p.id : "";
+  $("etitle").textContent = p ? "ویرایش سرور" : "سرور جدید";
+  $("name").value = p && p.name !== p.host ? p.name : "";
+  $("host").value = p ? p.host : "";
+  $("port").value = p ? p.port : 22;
+  $("user").value = p ? p.user : "";
+  $("password").value = "";
+  $("password").placeholder = p ? "ذخیره شده" : "";
+  const dns = p ? p.dns : "1.1.1.1";
+  const known = [...$("dns").options].some(o => o.value === dns);
+  $("dns").value = known ? dns : "custom";
+  $("dnsip").value = known ? "" : dns;
+  $("customdns").hidden = known;
+  $("delete").hidden = !p;
+  $("eerror").hidden = true;
+  $("editor").showModal();
+}
+const editorError = e => { $("eerror").hidden = false; $("eerror").textContent = message(e); };
+
+$("add").onclick = () => openEditor(null);
+$("ecancel").onclick = () => $("editor").close();
+$("dns").onchange = () => { $("customdns").hidden = $("dns").value !== "custom"; };
+$("form").onsubmit = async e => {
+  e.preventDefault();
+  $("save").disabled = true;
   try {
-    const r = await api("ping", { host: latin($("host").value), port: Number(latin($("port").value)) || 0 });
-    $("pingresult").textContent = r.recv === 0 ? "پاسخی از سرور نرسید."
-      : `${fa(r.avg)} میلی‌ثانیه (${fa(r.min)} تا ${fa(r.max)})` + (r.recv < r.sent ? `، ${fa(r.recv)} پاسخ از ${fa(r.sent)}` : "");
-  } catch (e) {
-    $("pingresult").textContent = e.error === "cooldown" ? `${fa(e.detail)} ثانیه‌ی دیگر دوباره بزنید.` : message(e);
-  }
-  $("ping").disabled = false;
+    await api("profile", {
+      id: editing, name: $("name").value, host: latin($("host").value), port: Number(latin($("port").value)) || 0,
+      user: $("user").value, password: $("password").value,
+      dns: $("dns").value === "custom" ? latin($("dnsip").value) : $("dns").value,
+    });
+    delete pings[editing];
+    localError = "";
+    $("password").value = "";
+    $("editor").close();
+  } catch (err) { editorError(err); }
+  $("save").disabled = false;
+  refresh();
+};
+$("delete").onclick = async () => {
+  if (!await ask("حذف سرور", "این سرور، رمز آن و آمار مصرفش پاک می‌شود.", "حذف")) return;
+  try { await api("profile/delete", { id: editing }); $("editor").close(); } catch (err) { editorError(err); }
+  refresh();
 };
 
 $("quit").onclick = () => act(async () => {

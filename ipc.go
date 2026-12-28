@@ -27,7 +27,8 @@ type Session struct {
 }
 
 type ConnectParams struct {
-	Host     string `json:"host"`
+	Profile  string `json:"profile"`
+	IP       string `json:"ip"` // Host, already resolved by the app
 	Port     int    `json:"port"`
 	User     string `json:"user"`
 	Password string `json:"password"`
@@ -45,8 +46,12 @@ type Status struct {
 	Error      string    `json:"error,omitempty"` // machine-readable code, see errors.go
 	Detail     string    `json:"detail,omitempty"`
 	Since      time.Time `json:"since"`
-	Up         uint64    `json:"up"`
+	Profile    string    `json:"profile"` // ID of the profile in use
+	Session    string    `json:"session"` // changes with every connect command
+	Up         uint64    `json:"up"`      // bytes since the session began
 	Down       uint64    `json:"down"`
+	UpRate     uint64    `json:"up_rate"` // bytes per second
+	DownRate   uint64    `json:"down_rate"`
 	ServerPing int       `json:"server_ping"` // ms, -1 unknown
 	NetPing    int       `json:"net_ping"`    // ms through the tunnel, -1 unknown
 	ExitIP     string    `json:"exit_ip"`

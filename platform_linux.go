@@ -2,10 +2,12 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/zalando/go-keyring"
@@ -75,4 +77,8 @@ func init() {
 	if os.Getenv("BNET_TEST_KEYRING") != "" {
 		keyring.MockInit() // CI has no desktop keyring
 	}
+}
+
+func bindToInterface(fd uintptr, i net.Interface) error {
+	return syscall.SetsockoptString(int(fd), syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, i.Name)
 }

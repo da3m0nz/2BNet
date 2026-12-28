@@ -5,10 +5,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/zalando/go-keyring"
 )
 
 func TestDoHAndCache(t *testing.T) {
@@ -74,6 +77,59 @@ func TestPingUnreachable(t *testing.T) {
 	r, err := tcpPing(context.Background(), "127.0.0.1", port, 2)
 	if err != nil || r.Recv != 0 || r.Sent != 2 {
 		t.Fatalf("%+v %v", r, err)
+	}
+}
+
+func TestUsageCountsOnce(t *testing.T) {
+	u := loadUsage(filepath.Join(t.TempDir(), "none.json"))
+	d1 := time.Date(2026, 3, 1, 23, 59, 0, 0, time.Local)
+	d2 := d1.Add(2 * time.Minute)
+	u.add("p", "s1", traffic{10, 100}, d1)
+	u.add("p", "s1", traffic{10, 100}, d1) // repeated status
+	u.add("p", "s1", traffic{15, 150}, d2) // after midnight
+	u.add("p", "s2", traffic{1, 2}, d2)    // new session starts from zero
+	u.add("q", "s3", traffic{7, 7}, d2)
+	today, month := u.sum("p", d2)
+	if today != (traffic{6, 52}) || month != (traffic{16, 152}) {
+		t.Fatal(today, month)
+	}
+	u.add("p", "s4", traffic{1, 1}, d2.AddDate(0, 0, 90))
+	if len(u.Days["p"]) != 1 {
+		t.Fatal("old days were not removed", u.Days["p"])
+	}
+}
+
+func TestMigrateFromV01(t *testing.T) {
+	keyring.MockInit()
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "profile.json"), []byte(`{"host":"203.0.113.1","port":22,"user":"me","dns":"1.1.1.1","host_key":"ssh-ed25519 AAAA"}`), 0o600)
+	keyring.Set(keyringService, "me@203.0.113.1:22", "secret")
+	for range 2 { // the second load reads the new file
+		s, err := loadProfiles(dir)
+		if err != nil || len(s.Profiles) != 1 {
+			t.Fatal(s, err)
+		}
+		p, ok := s.get(s.Active)
+		if !ok || p.Host != "203.0.113.1" || p.HostKey == "" {
+			t.Fatalf("%+v", p)
+		}
+		if pw, _ := keyring.Get(keyringService, p.ID); pw != "secret" {
+			t.Fatal("password was not carried over")
+		}
+	}
+	if _, err := keyring.Get(keyringService, "me@203.0.113.1:22"); err == nil {
+		t.Fatal("old keychain entry is still there")
+	}
+}
+
+func TestDNSCheckIsNotForwarded(t *testing.T) {
+	d, _ := newTunnelDNS("192.0.2.53", func(context.Context, string, string) (net.Conn, error) {
+		t.Error("the check name left the resolver")
+		return nil, net.ErrClosed
+	})
+	m := d.handle(context.Background(), new(dns.Msg).SetQuestion("AbC"+dnsCheckSuffix, dns.TypeA))
+	if len(m.Answer) != 1 || m.Answer[0].(*dns.A).A.String() != dnsCheckAddr.String() {
+		t.Fatal(m)
 	}
 }
 

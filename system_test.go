@@ -47,6 +47,18 @@ func systemLeakTest(t *testing.T, server netip.AddrPort) {
 		t.Log("note: this machine cannot send UDP directly even without the kill switch")
 	}
 
+	// Without protection the test must notice. Not every runner has open UDP.
+	seen := map[string]string{}
+	for _, c := range runLeakTest(context.Background(), "192.0.2.99") {
+		t.Logf("unprotected: %+v", c)
+		seen[c.Name] = c.Result
+	}
+	for _, name := range []string{"ip", "dns", "bypass"} {
+		if seen[name] != checkFail {
+			t.Errorf("leak test missed %q on an unprotected system: %s", name, seen[name])
+		}
+	}
+
 	if err := killSwitchOn(nil, server); err != nil {
 		t.Fatal("kill switch without tunnel: ", err)
 	}
@@ -80,6 +92,14 @@ func systemLeakTest(t *testing.T, server netip.AddrPort) {
 	}
 	if out != marker {
 		t.Errorf("traffic does not enter the tunnel: %q", out)
+	}
+	// The leak test itself, on this OS's resolver and network cards. The exit
+	// IP is unknown to the fake server, so only the other checks count.
+	for _, c := range runLeakTest(context.Background(), "") {
+		t.Logf("leak test: %+v", c)
+		if c.Name != "ip" && c.Result != checkPass {
+			t.Errorf("leak test %s: %s %s", c.Name, c.Result, c.Detail)
+		}
 	}
 	dev.close()
 	if out := get(); out != "" {

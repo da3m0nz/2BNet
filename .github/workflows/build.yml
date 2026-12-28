@@ -51,7 +51,7 @@ jobs:
       - uses: actions/setup-go@v5
         with: { go-version-file: go.mod }
       - run: |
-          V=0.1.0; [[ $GITHUB_REF == refs/tags/v* ]] && V=${GITHUB_REF_NAME#v}
+          V=0.2.0; [[ $GITHUB_REF == refs/tags/v* ]] && V=${GITHUB_REF_NAME#v}
           packaging/build-windows.sh "$V"
           packaging/build-mac.sh "$V"
           cd dist && shasum -a 256 2BNet-* > SHA256SUMS.txt && cat SHA256SUMS.txt

@@ -7,11 +7,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 T=$(mktemp -d); PIDS=()
 cleanup() {
+  set +e
   for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
-  pkill -f "$T/2bnet" || true
+  kill ${L1:-} ${L2:-} 2>/dev/null;   pkill -f "$T/2bnet" || true
   ip netns del bnc 2>/dev/null || true; ip netns del bns 2>/dev/null || true
-  userdel bnettest 2>/dev/null || true
-  rm -rf "$T" /var/lib/2BNet
+  pkill -9 -u bnettest 2>/dev/null; sleep 0.2; userdel bnettest 2>/dev/null || true
+  rm -rf "$T" /var/lib/2BNet /etc/netns/bnc
 }
 trap cleanup EXIT
 C="ip netns exec bnc"; S="ip netns exec bns"
@@ -20,6 +21,7 @@ fail() { echo "FAIL $1"; exit 1; }
 yes_() { if eval "$2" >/dev/null 2>&1; then pass "$1"; else fail "$1"; fi; }
 no_() { if eval "$2" >/dev/null 2>&1; then fail "$1"; else pass "$1"; fi; }
 
+mkdir -p /etc/netns/bnc; echo "nameserver 8.8.4.4" >/etc/netns/bnc/resolv.conf
 ip netns add bnc; ip netns add bns
 go build -o "$T/internet" ./test/internet
 if ! ip link add vc netns bnc type veth peer name vs netns bns 2>/dev/null; then
@@ -35,7 +37,7 @@ $C ip route add default via 10.9.0.1
 for a in 203.0.113.80 203.0.113.53; do $S ip addr add $a/32 dev lo; done
 if [ $IP6 ]; then $C ip -6 route add default via fd09::1; $S ip -6 addr add 2001:db8::80/128 dev lo nodad; fi
 
-go build -tags with_gvisor -ldflags "-X main.traceURL=http://203.0.113.80/cdn-cgi/trace" -o "$T/2bnet" .
+go build -tags with_gvisor -ldflags "-X main.traceURL=http://203.0.113.80/cdn-cgi/trace -X main.leakUDPAddr=203.0.113.80:9999 -X main.leakIPv6Addr=[2001:db8::80]:80 -X main.leakDNSAddr=10.9.0.1:53" -o "$T/2bnet" .
 useradd -M -s /usr/sbin/nologin bnettest; echo 'bnettest:correct horse' | chpasswd
 mkdir -p /run/sshd
 ssh-keygen -q -t ed25519 -N '' -f "$T/hk1"; ssh-keygen -q -t ed25519 -N '' -f "$T/hk2"
@@ -44,6 +46,9 @@ sshd_start() {
     -o UsePAM=no -o PidFile=none -o AllowTcpForwarding="${2:-yes}" 2>>"$T/sshd.log" & SSHD=$!; PIDS+=($SSHD); sleep 0.5
 }
 sshd_stop() { kill $SSHD; pkill -u bnettest || true; pkill -f 'sshd: bnettest' || true; sleep 0.3; }
+$S ip addr add 10.9.0.3/24 dev vs; ssh-keygen -q -t ed25519 -N '' -f "$T/hk3"
+$S /usr/sbin/sshd -D -e -f /dev/null -h "$T/hk3" -o Port=2223 -o ListenAddress=10.9.0.3 -o PasswordAuthentication=yes \
+  -o UsePAM=no -o PidFile=none 2>>"$T/sshd2.log" & PIDS+=($!)
 sshd_start "$T/hk1"
 $S "$T/internet" >"$T/internet.log" & PIDS+=($!)
 sleep 0.5
@@ -63,7 +68,16 @@ start_app() {
 api() { $C curl -s -m 25 -b "$T/jar" ${2:+-d "$2"} "$BASE/api/$1"; }
 state() { api state | python3 -c 'import json,sys; s=json.load(sys.stdin)["status"]; print(s["state"], s.get("error",""), s.get("detail",""))'; }
 wait_state() { local s; for _ in $(seq "${2:-60}"); do s=$(state); [[ $s == $1* ]] && return 0; sleep 0.25; done; echo "state is '$s', wanted '$1'"; cat "$T/app.err" "$T/sshd.log" | tail -20; return 1; }
-profile() { echo "{\"host\":\"10.9.0.1\",\"port\":2222,\"user\":\"bnettest\",\"password\":\"$1\",\"dns\":\"203.0.113.53\"}"; }
+ID=
+get() { python3 -c "import json,sys; v=json.load(sys.stdin); print($1)"; }
+leaks() { # waits for the leak test and prints name=result pairs
+  for _ in $(seq 100); do
+    api state | get '"wait" if v["leak"]["running"] or not v["leak"]["checks"] else " ".join(c["name"]+"="+c["result"] for c in v["leak"]["checks"])' >"$T/leaks"
+    grep -q wait "$T/leaks" || break; sleep 0.25
+  done
+  cat "$T/leaks"
+}
+profile() { echo "{\"id\":\"$ID\",\"name\":\"one\",\"host\":\"10.9.0.1\",\"port\":2222,\"user\":\"bnettest\",\"password\":\"$1\",\"dns\":\"203.0.113.53\"}"; }
 start_app
 
 no_ "API refuses requests without the cookie" "$C curl -sf $BASE/api/state"
@@ -72,7 +86,7 @@ no_ "API refuses a foreign Host" "$C curl -sf -b $T/jar -H 'Host: evil.test' $BA
 no_ "launch link works only once" "$C curl -s -c - -o /dev/null '$URL' | grep -q bnet_ui"
 yes_ "ping gets 3 of 3 replies" "api ping '{\"host\":\"10.9.0.1\",\"port\":2222}' | grep -q '\"recv\":3'"
 
-api profile "$(profile wrong)" >/dev/null
+ID=$(api profile "$(profile wrong)" | get 'v["id"]')
 FP=$(api connect '{}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["trust"]["fingerprint"])')
 [ "$FP" = "$(ssh-keygen -lf "$T/hk1.pub" | cut -d' ' -f2)" ] && pass "first connection shows the real fingerprint" || fail "fingerprint"
 api trust "{\"fingerprint\":\"$FP\"}" >/dev/null
@@ -97,7 +111,30 @@ api state | python3 -c '
 import json,sys; v=json.load(sys.stdin); s=v["status"]
 assert s["server_ping"]>=0 and s["net_ping"]>=0, s
 assert s["down"]>20_000_000 and s["exit_ip"]=="203.0.113.80", s
-assert v["verified"]=="ok", v' && pass "live ping, traffic, exit IP and whole-system check"
+assert s["session"] and s["profile"]==v["active"], s
+p=v["profiles"][0]; assert p["today"]["down"]>20_000_000 and p["today"]==p["month"], p' && pass "live ping, traffic, exit IP and usage"
+L=$(leaks); [ "$L" = "ip=pass dns=pass ipv6=pass udp=pass bypass=pass bypass_dns=pass" ] && pass "leak test passes" || fail "leak test: $L"
+$C nft list table inet bnet >"$T/rules"; $C nft delete table inet bnet; api leaktest '{}' >/dev/null; sleep 0.3
+L=$(leaks); [[ $L == *"bypass=fail bypass_dns=fail" ]] && pass "leak test notices a missing kill switch" || fail "leak test missed it: $L"
+
+# --- second profile ---
+ID2=$(api profile '{"name":"two","host":"10.9.0.3","port":2223,"user":"bnettest","password":"correct horse","dns":"203.0.113.53"}' | get 'v["id"]')
+yes_ "the connected profile cannot be deleted" "api profile/delete '{\"id\":\"$ID\"}' | grep -q busy"
+yes_ "ping is refused while connected" "api ping '{\"host\":\"10.9.0.3\",\"port\":2223}' | grep -q busy"
+api select "{\"id\":\"$ID2\"}" >/dev/null; $C nft -f "$T/rules"
+FP=$(api connect '{}' | get 'v["trust"]["fingerprint"]')
+[ "$FP" = "$(ssh-keygen -lf "$T/hk3.pub" | cut -d' ' -f2)" ] && pass "new server's key is read through the current tunnel" || fail "fingerprint 2"
+probe() { while :; do $C curl -s -m 1 "$@" http://203.0.113.80/ || true; sleep 0.05; done; }
+probe >"$T/during" & L1=$!; probe --interface vc >"$T/bound" & L2=$!; sleep 0.5
+yes_ "old tunnel still works while the key is being checked" "$C $WEB | grep -qv 'from 10.9.0.2'"
+api trust "{\"fingerprint\":\"$FP\"}" >/dev/null; sleep 1
+wait_state connected || fail "switch"; [ "$(api state | get 'v["status"]["profile"]')" = "$ID2" ] && pass "switched to the second server" || fail "switch"
+yes_ "traffic uses the second server" "grep -q 'Accepted password' $T/sshd2.log && $C $WEB"
+kill $L1 $L2; wait $L1 $L2 2>/dev/null || true
+yes_ "requests got through during the switch" "grep -q from $T/during"
+no_ "none of them showed the real address" "grep -q 'from 10.9.0.2' $T/during || grep -q from $T/bound"
+api select "{\"id\":\"$ID\"}" >/dev/null; api connect '{}' >/dev/null; sleep 1; wait_state connected || fail "switch back"
+yes_ "an unused profile can be deleted" "api profile/delete '{\"id\":\"$ID2\"}' | grep -q true"
 
 # --- kill switch ---
 sshd_stop; wait_state reconnecting || fail "lost server is noticed"; pass "lost server is noticed"

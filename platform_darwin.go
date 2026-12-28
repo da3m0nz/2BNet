@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -221,4 +222,8 @@ func openUI(url string) error {
 		}
 	}
 	return exec.Command("/usr/bin/open", url).Run()
+}
+
+func bindToInterface(fd uintptr, i net.Interface) error {
+	return unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_BOUND_IF, i.Index)
 }

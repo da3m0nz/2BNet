@@ -7,7 +7,6 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"mime"
@@ -17,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,17 +36,6 @@ const (
 	idleExit       = 3 * time.Minute
 )
 
-// Profile is stored on disk. The password never is; it lives in the keychain.
-type Profile struct {
-	Host    string `json:"host"`
-	Port    int    `json:"port"`
-	User    string `json:"user"`
-	DNS     string `json:"dns"`
-	HostKey string `json:"host_key,omitempty"`
-}
-
-func (p *Profile) account() string { return fmt.Sprintf("%s@%s:%d", p.User, p.Host, p.Port) }
-
 type instanceInfo struct {
 	Addr string `json:"addr"`
 	Key  string `json:"key"`
@@ -60,7 +49,8 @@ type app struct {
 	session Session
 
 	mu        sync.Mutex
-	profile   Profile
+	store     profileStore
+	usage     *usageStore
 	status    Status
 	launchErr error
 	starting  bool
@@ -68,11 +58,19 @@ type app struct {
 	linkUp    chan struct{} // closed while the helper is attached
 	tickets   map[string]time.Time
 	pending   ssh.PublicKey // host key waiting for the user's approval
-	lastPing  time.Time
+	pendingID string        // and the profile it is for
+	lastPing  map[string]time.Time
 	lastSeen  time.Time
-	verified  string // "", "ok" or "fail": does the system itself use the tunnel
-	verifyFor string
+	leak      leakState
 	quit      chan struct{}
+}
+
+// leakState holds the result of the leak test for one session and exit IP.
+type leakState struct {
+	key     string
+	running bool
+	at      time.Time
+	checks  []Check
 }
 
 func runApp() error {
@@ -94,17 +92,16 @@ func runApp() error {
 	a := &app{
 		dir: dir, addr: ui.Addr().String(), key: rand.Text(), cookie: rand.Text(),
 		session:  Session{hl.Addr().String(), rand.Text(), rand.Text()},
-		profile:  Profile{Port: 22, DNS: "1.1.1.1"},
+		usage:    loadUsage(filepath.Join(dir, "usage.json")),
+		lastPing: map[string]time.Time{},
 		status:   Status{State: StateIdle, ServerPing: -1, NetPing: -1},
 		linkUp:   make(chan struct{}),
 		tickets:  map[string]time.Time{},
 		lastSeen: time.Now(),
 		quit:     make(chan struct{}),
 	}
-	if b, err := os.ReadFile(a.path("profile.json")); err == nil {
-		if err := json.Unmarshal(b, &a.profile); err != nil {
-			return fmt.Errorf("profile.json: %w", err)
-		}
+	if a.store, err = loadProfiles(dir); err != nil {
+		return err
 	}
 	if err := writeJSON(a.path("session.json"), a.session); err != nil {
 		return err
@@ -118,6 +115,8 @@ func runApp() error {
 	srv := &http.Server{Handler: a.routes(), ReadHeaderTimeout: 10 * time.Second}
 	go srv.Serve(ui)
 	go a.exitWhenUnused()
+	go a.saveUsage()
+	defer a.flushUsage()
 	if err := openUI(a.launchURL()); err != nil {
 		return err
 	}
@@ -174,6 +173,20 @@ func (a *app) exitWhenUnused() {
 	}
 }
 
+func (a *app) saveUsage() {
+	for range time.Tick(15 * time.Second) {
+		a.flushUsage()
+	}
+}
+
+func (a *app) flushUsage() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.usage.dirty && writeJSON(a.path("usage.json"), a.usage) == nil {
+		a.usage.dirty = false
+	}
+}
+
 func (a *app) shutdown() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -226,7 +239,8 @@ func (a *app) serveHelper(conn net.Conn) {
 			first = false
 		}
 		a.status = s
-		a.verifyLocked()
+		a.usage.add(s.Profile, s.Session, traffic{s.Up, s.Down}, time.Now())
+		a.autoLeakTestLocked()
 		a.mu.Unlock()
 	}
 	if first {
@@ -281,34 +295,38 @@ func (a *app) withHelper(cmd Command) {
 	}()
 }
 
-// verifyLocked compares the public IP that an ordinary program sees with the
-// one seen from inside the SSH connection.
-func (a *app) verifyLocked() {
+// autoLeakTestLocked runs the leak test once per session and exit IP.
+func (a *app) autoLeakTestLocked() {
 	if a.status.State != StateConnected || a.status.ExitIP == "" {
-		a.verified, a.verifyFor = "", ""
-		return
-	}
-	if a.verifyFor == a.status.ExitIP {
-		return
-	}
-	want := a.status.ExitIP
-	a.verifyFor, a.verified = want, ""
-	go func() {
-		result := "fail"
-		for range 3 {
-			ip, _, err := publicIP(context.Background(), (&net.Dialer{}).DialContext)
-			if err == nil {
-				if ip == want {
-					result = "ok"
-				}
-				break
-			}
-			time.Sleep(2 * time.Second)
+		if a.status.State != StateReconnecting {
+			a.leak = leakState{}
 		}
+		return
+	}
+	if a.leak.key != a.status.Session+a.status.ExitIP {
+		a.startLeakTestLocked()
+	}
+}
+
+func (a *app) startLeakTestLocked() {
+	key, exitIP := a.status.Session+a.status.ExitIP, a.status.ExitIP
+	if a.leak.running && a.leak.key == key {
+		return
+	}
+	a.leak = leakState{key: key, running: true}
+	go func() {
+		checks := runLeakTest(context.Background(), exitIP)
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		if a.verifyFor == want {
-			a.verified = result
+		if a.leak.key != key {
+			return
+		}
+		a.leak.running = false
+		// Results from a moment when the tunnel was down say nothing.
+		if a.status.State == StateConnected {
+			a.leak.checks, a.leak.at = checks, time.Now()
+		} else {
+			a.leak.key = ""
 		}
 	}()
 }
@@ -366,6 +384,9 @@ func (a *app) routes() http.Handler {
 	}
 	api("GET /api/state", a.apiState)
 	api("POST /api/profile", a.apiProfile)
+	api("POST /api/profile/delete", a.apiDelete)
+	api("POST /api/select", a.apiSelect)
+	api("POST /api/leaktest", a.apiLeakTest)
 	api("POST /api/connect", a.apiConnect)
 	api("POST /api/trust", a.apiTrust)
 	api("POST /api/forget-key", a.apiForgetKey)
@@ -409,14 +430,22 @@ func (a *app) apiState(*http.Request) (any, error) {
 			s.Error, s.Detail = errorCode(a.launchErr)
 		}
 	}
+	profiles := []map[string]any{}
+	now := time.Now()
+	for _, p := range a.store.Profiles {
+		today, month := a.usage.sum(p.ID, now)
+		profiles = append(profiles, map[string]any{
+			"id": p.ID, "name": p.Name, "host": p.Host, "port": p.Port, "user": p.User, "dns": p.DNS,
+			"today": today, "month": month,
+		})
+	}
+	leak := map[string]any{"running": a.leak.running, "checks": a.leak.checks, "at": a.leak.at}
+	if a.leak.checks != nil {
+		leak["result"] = worst(a.leak.checks)
+	}
 	return map[string]any{
-		"status":   s,
-		"verified": a.verified,
-		"version":  version,
-		"profile": map[string]any{
-			"host": a.profile.Host, "port": a.profile.Port, "user": a.profile.User,
-			"dns": a.profile.DNS, "trusted": a.profile.HostKey != "",
-		},
+		"status": s, "version": version, "leak": leak,
+		"active": a.store.Active, "profiles": profiles,
 	}, nil
 }
 
@@ -441,15 +470,45 @@ func decode(r *http.Request, v any) error {
 	return nil
 }
 
+// inUseLocked tells whether the tunnel or the kill switch depends on a profile.
+func (a *app) inUseLocked(id string) bool {
+	return a.status.Profile == id && a.status.State != StateIdle && a.status.State != StateBlocked
+}
+
+// updateStore changes the profiles in memory only if saving them worked.
+func (a *app) updateStore(f func(*profileStore) error) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	next := a.store.clone()
+	if err := f(&next); err != nil {
+		return err
+	}
+	if err := writeJSON(a.path("profiles.json"), next); err != nil {
+		return err
+	}
+	a.store = next
+	return nil
+}
+
+var errNoProfile = coded(errInput, errors.New("profile"))
+
 func (a *app) apiProfile(r *http.Request) (any, error) {
 	var in struct {
-		Profile
+		ID       string `json:"id"` // empty: new profile
+		Name     string `json:"name"`
+		Host     string `json:"host"`
+		Port     int    `json:"port"`
+		User     string `json:"user"`
+		DNS      string `json:"dns"`
 		Password string `json:"password"` // empty: keep the saved one
 	}
 	if err := decode(r, &in); err != nil {
 		return nil, err
 	}
-	p := Profile{Host: strings.TrimSpace(in.Host), Port: in.Port, User: strings.TrimSpace(in.User), DNS: strings.TrimSpace(in.DNS)}
+	p := Profile{
+		ID: in.ID, Name: strings.TrimSpace(in.Name), Host: strings.TrimSpace(in.Host), Port: in.Port,
+		User: strings.TrimSpace(in.User), DNS: strings.TrimSpace(in.DNS),
+	}
 	if err := validateTarget(p.Host, p.Port); err != nil {
 		return nil, err
 	}
@@ -459,64 +518,158 @@ func (a *app) apiProfile(r *http.Request) (any, error) {
 	if ip, err := netip.ParseAddr(p.DNS); err != nil || !ip.Is4() || ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() {
 		return nil, coded(errInput, errors.New("dns"))
 	}
+	if p.Name == "" {
+		p.Name = p.Host
+	}
+	if len([]rune(p.Name)) > 60 {
+		return nil, coded(errInput, errors.New("name"))
+	}
+	if p.ID == "" {
+		p.ID = newProfileID()
+	}
 	a.mu.Lock()
-	old := a.profile
+	_, exists := a.store.get(p.ID)
+	inUse := a.inUseLocked(p.ID)
 	a.mu.Unlock()
+	if in.ID != "" && !exists {
+		return nil, errNoProfile
+	}
+	if inUse {
+		return nil, coded(errBusy, nil)
+	}
 	if in.Password == "" {
-		if _, err := keyring.Get(keyringService, p.account()); err != nil {
+		if _, err := keyring.Get(keyringService, p.ID); err != nil {
 			return nil, coded(errInput, errors.New("password"))
 		}
-	} else if err := keyring.Set(keyringService, p.account(), in.Password); err != nil {
+	} else if err := keyring.Set(keyringService, p.ID, in.Password); err != nil {
 		return nil, coded(errKeychain, err)
 	}
-	if old.Host == p.Host && old.Port == p.Port {
-		p.HostKey = old.HostKey
+	err := a.updateStore(func(s *profileStore) error {
+		i := s.index(p.ID)
+		if i < 0 {
+			s.Profiles = append(s.Profiles, p)
+			s.Active = p.ID
+			return nil
+		}
+		if old := s.Profiles[i]; old.Host == p.Host && old.Port == p.Port {
+			p.HostKey, p.LastIP = old.HostKey, old.LastIP
+		}
+		s.Profiles[i] = p
+		return nil
+	})
+	return map[string]string{"id": p.ID}, err
+}
+
+func decodeID(r *http.Request) (string, error) {
+	var in struct {
+		ID string `json:"id"`
 	}
-	if err := a.saveProfile(p); err != nil {
+	err := decode(r, &in)
+	return in.ID, err
+}
+
+func (a *app) apiDelete(r *http.Request) (any, error) {
+	id, err := decodeID(r)
+	if err != nil {
 		return nil, err
 	}
-	if old.Host != "" && old.account() != p.account() {
-		keyring.Delete(keyringService, old.account())
+	a.mu.Lock()
+	inUse := a.inUseLocked(id)
+	a.mu.Unlock()
+	if inUse {
+		return nil, coded(errBusy, nil)
+	}
+	err = a.updateStore(func(s *profileStore) error {
+		i := s.index(id)
+		if i < 0 {
+			return errNoProfile
+		}
+		s.Profiles = slices.Delete(s.Profiles, i, i+1)
+		if s.Active == id {
+			s.Active = ""
+			if len(s.Profiles) > 0 {
+				s.Active = s.Profiles[0].ID
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	a.mu.Lock()
+	delete(a.usage.Days, id)
+	a.usage.dirty = true
+	a.mu.Unlock()
+	if err := keyring.Delete(keyringService, id); err != nil && !errors.Is(err, keyring.ErrNotFound) {
+		return nil, coded(errKeychain, err)
 	}
 	return ok{true}, nil
 }
 
-func (a *app) saveProfile(p Profile) error {
-	if err := writeJSON(a.path("profile.json"), p); err != nil {
-		return err
+func (a *app) apiSelect(r *http.Request) (any, error) {
+	id, err := decodeID(r)
+	if err != nil {
+		return nil, err
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.profile = p
-	return nil
+	return ok{true}, a.updateStore(func(s *profileStore) error {
+		if s.index(id) < 0 {
+			return errNoProfile
+		}
+		s.Active = id
+		return nil
+	})
 }
 
+// apiConnect connects to the active profile. If another one is connected, the
+// helper switches over without ever opening the kill switch.
 func (a *app) apiConnect(r *http.Request) (any, error) {
 	a.mu.Lock()
-	p := a.profile
+	p, found := a.store.get(a.store.Active)
 	a.launchErr = nil
 	a.mu.Unlock()
-	if p.Host == "" {
-		return nil, coded(errInput, errors.New("host"))
+	if !found {
+		return nil, errNoProfile
 	}
-	password, err := keyring.Get(keyringService, p.account())
+	password, err := keyring.Get(keyringService, p.ID)
 	if errors.Is(err, keyring.ErrNotFound) {
 		return nil, coded(errInput, errors.New("password"))
 	} else if err != nil {
 		return nil, coded(errKeychain, err)
 	}
+	// While another server is connected this lookup and the key probe below go
+	// through its tunnel, so they reveal nothing either.
+	rctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+	ip, err := resolveServer(rctx, p.Host)
+	cancel()
+	if err != nil {
+		if code, _ := errorCode(err); p.LastIP == "" || code != errUnreachable {
+			return nil, err
+		}
+		ip = netip.MustParseAddr(p.LastIP)
+	}
 	if p.HostKey == "" {
-		k, err := probeHostKey(r.Context(), p.Host, p.Port)
+		k, err := probeHostKey(r.Context(), ip.String(), p.Port)
 		if err != nil {
 			return nil, err
 		}
 		a.mu.Lock()
-		a.pending = k
+		a.pending, a.pendingID = k, p.ID
 		a.mu.Unlock()
 		return map[string]any{"trust": map[string]string{"type": k.Type(), "fingerprint": ssh.FingerprintSHA256(k)}}, nil
 	}
+	if p.LastIP != ip.String() {
+		if err := a.updateStore(func(s *profileStore) error {
+			if i := s.index(p.ID); i >= 0 {
+				s.Profiles[i].LastIP = ip.String()
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
 	a.withHelper(Command{Type: "connect", Connect: &ConnectParams{
-		Host: p.Host, Port: p.Port, User: p.User, Password: password, HostKey: p.HostKey, DNS: p.DNS,
+		Profile: p.ID, IP: ip.String(), Port: p.Port, User: p.User,
+		Password: password, HostKey: p.HostKey, DNS: p.DNS,
 	}})
 	return ok{true}, nil
 }
@@ -529,25 +682,45 @@ func (a *app) apiTrust(r *http.Request) (any, error) {
 		return nil, err
 	}
 	a.mu.Lock()
-	k, p := a.pending, a.profile
+	k, id := a.pending, a.pendingID
 	a.pending = nil
 	a.mu.Unlock()
 	if k == nil || ssh.FingerprintSHA256(k) != in.Fingerprint {
 		return nil, coded(errHostKey, nil)
 	}
-	p.HostKey = strings.TrimSpace(string(ssh.MarshalAuthorizedKey(k)))
-	if err := a.saveProfile(p); err != nil {
+	err := a.updateStore(func(s *profileStore) error {
+		i := s.index(id)
+		if i < 0 || s.Active != id {
+			return errNoProfile
+		}
+		s.Profiles[i].HostKey = strings.TrimSpace(string(ssh.MarshalAuthorizedKey(k)))
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
 	return a.apiConnect(r)
 }
 
 func (a *app) apiForgetKey(*http.Request) (any, error) {
+	return ok{true}, a.updateStore(func(s *profileStore) error {
+		i := s.index(s.Active)
+		if i < 0 {
+			return errNoProfile
+		}
+		s.Profiles[i].HostKey = ""
+		return nil
+	})
+}
+
+func (a *app) apiLeakTest(*http.Request) (any, error) {
 	a.mu.Lock()
-	p := a.profile
-	a.mu.Unlock()
-	p.HostKey = ""
-	return ok{true}, a.saveProfile(p)
+	defer a.mu.Unlock()
+	if a.status.State != StateConnected || a.status.ExitIP == "" {
+		return nil, coded(errBusy, errors.New("not connected"))
+	}
+	a.startLeakTestLocked()
+	return ok{true}, nil
 }
 
 func (a *app) apiDisconnect(*http.Request) (any, error) {
@@ -576,12 +749,19 @@ func (a *app) apiPing(r *http.Request) (any, error) {
 	if err := validateTarget(in.Host, in.Port); err != nil {
 		return nil, err
 	}
+	target := net.JoinHostPort(in.Host, strconv.Itoa(in.Port))
 	a.mu.Lock()
-	wait := pingCooldown - time.Since(a.lastPing)
-	if wait <= 0 {
-		a.lastPing = time.Now()
+	wait := pingCooldown - time.Since(a.lastPing[target])
+	// With a tunnel up, the way to any other server leads through it, and the
+	// number would not be the distance to that server.
+	busy := a.status.State != StateIdle
+	if wait <= 0 && !busy {
+		a.lastPing[target] = time.Now()
 	}
 	a.mu.Unlock()
+	if busy {
+		return nil, coded(errBusy, nil)
+	}
 	if wait > 0 {
 		return nil, coded("cooldown", errors.New(strconv.Itoa(int(wait/time.Second)+1)))
 	}

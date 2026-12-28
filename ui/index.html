@@ -29,23 +29,56 @@
   <p id="error" class="error" role="alert" hidden></p>
 
   <section id="live" class="card" hidden>
+    <div class="speed">
+      <div><span>دانلود</span><strong id="downrate"></strong></div>
+      <div><span>آپلود</span><strong id="uprate"></strong></div>
+    </div>
     <dl>
       <div><dt>IP خروجی</dt><dd id="ip" dir="ltr"></dd></div>
-      <div><dt>ترافیک کل سیستم</dt><dd id="verified"></dd></div>
-      <div><dt>پینگ تا سرور</dt><dd id="sping"></dd></div>
-      <div><dt>پینگ تا اینترنت</dt><dd id="nping"></dd></div>
-      <div><dt>دانلود</dt><dd id="down"></dd></div>
-      <div><dt>آپلود</dt><dd id="up"></dd></div>
       <div><dt>مدت اتصال</dt><dd id="time"></dd></div>
+      <div><dt>مصرف این اتصال</dt><dd id="used"></dd></div>
+      <div><dt>پینگ تا اینترنت</dt><dd id="nping"></dd></div>
+      <div><dt>پینگ تا سرور</dt><dd id="sping"></dd></div>
     </dl>
-    <svg id="chart" viewBox="0 0 300 40" preserveAspectRatio="none" role="img" aria-label="نمودار پینگ تا سرور"><polyline points=""/></svg>
+    <svg id="chart" viewBox="0 0 300 40" preserveAspectRatio="none" role="img" aria-label="نمودار پینگ تا سرور در پنج دقیقه‌ی اخیر"><polyline points=""/></svg>
   </section>
 
-  <form id="form" class="card" autocomplete="off">
-    <h2>سرور SSH</h2>
+  <section id="leak" class="card" hidden>
+    <div class="cardhead">
+      <h2>تست نشت</h2>
+      <button id="leakrun" class="small">تست دوباره</button>
+    </div>
+    <p id="leaksum" class="muted" aria-live="polite"></p>
+    <ul id="checks" class="checks"></ul>
+  </section>
+
+  <section class="card" id="servers">
+    <div class="cardhead">
+      <h2>سرورها</h2>
+      <button id="pingall" class="small">پینگ همه</button>
+      <button id="add" class="small">افزودن سرور</button>
+    </div>
+    <p id="empty" class="muted" hidden>هنوز سروری اضافه نکرده‌اید.</p>
+    <ul id="list" class="list"></ul>
+  </section>
+</main>
+
+<dialog id="dialog">
+  <h2 id="dtitle"></h2>
+  <p id="dtext"></p>
+  <code id="dcode" dir="ltr" hidden></code>
+  <div class="actions">
+    <button id="dok" class="primary"></button>
+    <button id="dcancel" class="secondary">انصراف</button>
+  </div>
+</dialog>
+<dialog id="editor">
+  <form id="form" method="dialog" autocomplete="off">
+    <h2 id="etitle"></h2>
+    <label>نام دلخواه<input id="name" maxlength="60" placeholder="مثلاً سرور آلمان"></label>
     <div class="row">
-      <label class="grow">آدرس IP<input id="host" dir="ltr" inputmode="decimal" spellcheck="false" placeholder="203.0.113.10"></label>
-      <label class="port">پورت<input id="port" dir="ltr" inputmode="numeric" placeholder="22"></label>
+      <label class="grow">آدرس IP<input id="host" dir="ltr" spellcheck="false" autocapitalize="off" placeholder="203.0.113.10"></label>
+      <label class="port">پورت<input id="port" dir="ltr" inputmode="numeric"></label>
     </div>
     <label>نام کاربری<input id="user" dir="ltr" spellcheck="false" autocapitalize="off"></label>
     <label>رمز عبور<input id="password" dir="ltr" type="password" autocomplete="new-password"></label>
@@ -58,22 +91,13 @@
       </select>
     </label>
     <label id="customdns" hidden>آدرس DNS دلخواه<input id="dnsip" dir="ltr" inputmode="decimal"></label>
-    <div class="pingrow">
-      <button id="ping" type="button" class="secondary">
-        <svg viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>پینگ سرور</button>
-      <span id="pingresult" aria-live="polite"></span>
+    <p id="eerror" class="fielderror" role="alert" hidden></p>
+    <div class="actions">
+      <button id="save" class="primary" type="submit">ذخیره</button>
+      <button id="ecancel" class="secondary" type="button">انصراف</button>
+      <button id="delete" class="secondary danger" type="button">حذف</button>
     </div>
   </form>
-</main>
-
-<dialog id="dialog">
-  <h2 id="dtitle"></h2>
-  <p id="dtext"></p>
-  <code id="dcode" dir="ltr" hidden></code>
-  <div class="actions">
-    <button id="dok" class="primary"></button>
-    <button id="dcancel" class="secondary">انصراف</button>
-  </div>
 </dialog>
 <script src="app.js"></script>
 </body>
