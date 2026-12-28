@@ -26,7 +26,7 @@ func TestSystemDarwin(t *testing.T) {
 	if os.Getenv("BNET_SYSTEM_TEST") == "" {
 		t.Skip("set BNET_SYSTEM_TEST=1 and run as root")
 	}
-	server := netip.MustParseAddrPort("192.0.2.1:22")
+	server := netip.MustParseAddrPort("8.8.4.4:443")
 	os.MkdirAll(systemStateDir, 0o755)
 	before, _ := run("", "/usr/sbin/networksetup", "-listallnetworkservices")
 	svc := parseServices(before)[0]

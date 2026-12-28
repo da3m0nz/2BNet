@@ -12,5 +12,5 @@ func TestSystemWindows(t *testing.T) {
 		t.Skip("set BNET_SYSTEM_TEST=1 and run as administrator")
 	}
 	os.MkdirAll(systemStateDir, 0o755)
-	systemLeakTest(t, netip.MustParseAddrPort("192.0.2.1:22"))
+	systemLeakTest(t, netip.MustParseAddrPort("8.8.4.4:443"))
 }

@@ -118,6 +118,15 @@ func systemLeakTest(t *testing.T, server netip.AddrPort) {
 			t.Errorf("leak test %s: %s %s", c.Name, c.Result, c.Detail)
 		}
 	}
+	// Reconnecting has to work while everything else is blocked.
+	if c, err := net.DialTimeout("tcp4", server.String(), 6*time.Second); err != nil {
+		t.Error("the kill switch blocks the way to the server: ", err)
+	} else {
+		if !strings.HasPrefix(c.LocalAddr().String(), outside.LocalAddr().(*net.TCPAddr).IP.String()+":") {
+			t.Error("the connection to the server goes into the tunnel: ", c.LocalAddr())
+		}
+		c.Close()
+	}
 	// A direct site, on an address that a site in the tunnel shares.
 	h.useInterfaceOf(outside.LocalAddr())
 	if h.physical.Load() == nil {
@@ -138,6 +147,11 @@ func systemLeakTest(t *testing.T, server netip.AddrPort) {
 	}
 	if out := site("direct.example"); !strings.Contains(out, "HTTP/") || strings.Contains(out, marker) {
 		t.Errorf("a direct site is not reached directly: %q", out)
+		i := *h.physical.Load()
+		_, err := boundDialer(i).Dial("tcp4", "1.0.0.1:80")
+		t.Logf("bound to %q (%d): %v", i.Name, i.Index, err)
+		_, err = (&net.Dialer{LocalAddr: &net.TCPAddr{IP: outside.LocalAddr().(*net.TCPAddr).IP}}).Dial("tcp4", "1.0.0.1:80")
+		t.Logf("with its address: %v", err)
 	}
 	if out := site("other.example"); !strings.Contains(out, marker) {
 		t.Errorf("another site on the same address left the tunnel: %q", out)
