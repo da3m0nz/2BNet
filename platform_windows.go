@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -62,12 +63,34 @@ func wfpUpdate(add func(*wf.Session) error) error {
 	return tx.Commit()
 }
 
-func killSwitchOn(t *tunDevice, server netip.AddrPort) error {
+// ownAppID returns this program's name in firewall rules. Windows compares it
+// as text with the file's real path, but a program may have been started by
+// another one: a short name such as PROGRA~1, a link or a mapped drive. The
+// rule would then never match, and the program could not reach the server.
+func ownAppID() (string, error) {
 	exe, err := os.Executable()
 	if err != nil {
-		return err
+		return "", err
 	}
-	appID, err := wf.AppID(exe)
+	f, err := os.Open(exe)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	b := make([]uint16, 32768)
+	n, err := windows.GetFinalPathNameByHandle(windows.Handle(f.Fd()), &b[0], uint32(len(b)), 0)
+	if err != nil {
+		return "", err
+	}
+	path := windows.UTF16ToString(b[:n])
+	if rest, ok := strings.CutPrefix(path, `\\?\UNC\`); ok {
+		path = `\\` + rest
+	}
+	return wf.AppID(strings.TrimPrefix(path, `\\?\`))
+}
+
+func killSwitchOn(t *tunDevice, server netip.AddrPort) error {
+	appID, err := ownAppID()
 	if err != nil {
 		return err
 	}
@@ -160,11 +183,8 @@ func directAllow(ip netip.Addr) error {
 	direct.Lock()
 	defer direct.Unlock()
 	if direct.s == nil {
-		exe, err := os.Executable()
-		if err != nil {
-			return err
-		}
-		if direct.appID, err = wf.AppID(exe); err != nil {
+		var err error
+		if direct.appID, err = ownAppID(); err != nil {
 			return err
 		}
 		if direct.s, err = wf.New(&wf.Options{Name: "2BNet direct sites", Dynamic: true}); err != nil {
