@@ -11,8 +11,8 @@ done
 lipo -create -output "$APP/Contents/MacOS/2BNet" dist/mac-amd64 dist/mac-arm64
 sed "s/VERSION/$V/" packaging/Info.plist >"$APP/Contents/Info.plist"
 for s in 16 32 128 256 512; do
-  sips -z $s $s assets/icon.png --out "dist/icon.iconset/icon_${s}x$s.png" >/dev/null
-  sips -z $((s * 2)) $((s * 2)) assets/icon.png --out "dist/icon.iconset/icon_${s}x$s@2x.png" >/dev/null
+  sips -z $s $s assets/icon-mac.png --out "dist/icon.iconset/icon_${s}x$s.png" >/dev/null
+  sips -z $((s * 2)) $((s * 2)) assets/icon-mac.png --out "dist/icon.iconset/icon_${s}x$s@2x.png" >/dev/null
 done
 iconutil -c icns dist/icon.iconset -o "$APP/Contents/Resources/icon.icns"
 codesign --force --deep --sign - "$APP" # ad-hoc: free, but Gatekeeper still asks once

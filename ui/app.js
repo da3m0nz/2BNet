@@ -76,6 +76,9 @@ function render(v) {
   if (s.state !== state) {
     if (s.state === "connected") history = [];
     state = s.state;
+    const icon = state === "connected" ? "icon-on.svg" : "icon-off.svg";
+    $("logo").src = icon;
+    $("favicon").href = icon;
   }
   const [title, hint] = states[state];
   $("state").textContent = title;

@@ -19,7 +19,6 @@
 body { background: var(--bg); color: var(--text); font: 400 14px/1.6 Vazirmatn, system-ui, sans-serif; }
 main { max-width: 440px; margin: 0 auto; padding: 16px 20px 28px; }
 header { display: flex; align-items: center; gap: 10px; }
-header img { border-radius: 6px; }
 h1 { font-size: 16px; font-weight: 600; flex: 1; text-align: start; }
 h2 { font-size: 15px; font-weight: 500; }
 svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
