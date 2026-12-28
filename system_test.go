@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -9,8 +10,11 @@ import (
 	"net/netip"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/miekg/dns"
 )
 
 // systemLeakTest runs the real adapter, routes, DNS and firewall of this OS.
@@ -118,7 +122,17 @@ func systemLeakTest(t *testing.T, server netip.AddrPort) {
 		t.Errorf("UDP does not go through the tunnel: %q", b)
 	}
 	g.close()
+	// Close with DNS answers still on their way. The system reuses the closed
+	// device's descriptor, so they must not turn up in new connections.
+	for i := range 200 {
+		q, _ := new(dns.Msg).SetQuestion(fmt.Sprintf("late%d.example.com.", i), dns.TypeA).Pack()
+		if c, err := net.Dial("udp", "1.1.1.1:53"); err == nil {
+			c.Write(q)
+			defer c.Close()
+		}
+	}
 	dev.close()
+	checkNoStrayData(t)
 	if out := get(); out != "" {
 		t.Errorf("leak after the tunnel died: %q", out)
 	}
@@ -135,4 +149,35 @@ func systemLeakTest(t *testing.T, server netip.AddrPort) {
 	} else {
 		c.Close()
 	}
+}
+
+// checkNoStrayData opens connections that carry nothing and expects nothing.
+func checkNoStrayData(t *testing.T) {
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	var wg sync.WaitGroup
+	silent := func(c net.Conn) {
+		defer c.Close()
+		b := make([]byte, 64)
+		c.SetReadDeadline(time.Now().Add(3 * time.Second))
+		if n, _ := c.Read(b); n > 0 {
+			t.Errorf("a new connection received stray data: %x", b[:n])
+		}
+	}
+	for range 20 {
+		a, err := net.Dial("tcp4", l.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := l.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		wg.Go(func() { silent(a) })
+		wg.Go(func() { silent(b) })
+	}
+	wg.Wait()
 }

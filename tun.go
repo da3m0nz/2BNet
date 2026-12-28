@@ -71,10 +71,11 @@ func openTun(server netip.Addr, dnsServer string, h *tunHandler) (*tunDevice, er
 	if err != nil {
 		return nil, coded(errTun, err)
 	}
+	t := guardTun(dev)
 	ctx, cancel := context.WithCancel(context.Background())
 	st, err := tun.NewStack("gvisor", tun.StackOptions{
 		Context:    ctx,
-		Tun:        dev,
+		Tun:        t,
 		TunOptions: opts,
 		UDPTimeout: time.Minute,
 		// The relay ties each of its sockets to one remote address.
@@ -86,11 +87,11 @@ func openTun(server netip.Addr, dnsServer string, h *tunHandler) (*tunDevice, er
 	})
 	if err != nil {
 		cancel()
-		dev.Close()
+		t.Close()
 		return nil, coded(errTun, err)
 	}
 	h.reset = st.ResetNetwork
-	return &tunDevice{dev, st, opts.Name, cancel}, nil
+	return &tunDevice{t, st, opts.Name, cancel}, nil
 }
 
 func hasIPv6() bool {
@@ -115,8 +116,8 @@ func (t *tunDevice) start() error {
 
 func (t *tunDevice) close() {
 	t.cancel()
+	t.stack.Close() // first, because its reader uses the device
 	t.dev.Close()
-	t.stack.Close()
 }
 
 // tunHandler decides what happens to each flow that enters the tunnel.
