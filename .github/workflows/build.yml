@@ -1,0 +1,74 @@
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  GOFLAGS: -tags=with_gvisor
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod }
+      - run: go vet ./... && go test ./...
+      - run: sudo apt-get update && sudo apt-get install -y openssh-server nftables dnsutils
+      - name: Full tunnel, leak and kill switch test
+        run: sudo env "PATH=$PATH" GOFLAGS="$GOFLAGS" GOCACHE="$(go env GOCACHE)" GOMODCACHE="$(go env GOMODCACHE)" bash test/e2e.sh
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod }
+      - run: go vet .
+      - name: Adapter, routes and kill switch on real Windows
+        run: go test -v -count=1 .
+        env: { BNET_SYSTEM_TEST: 1 }
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod }
+      - run: go vet .
+      - name: Adapter, routes, DNS and kill switch on real macOS
+        run: go test -c -o t.test . && sudo BNET_SYSTEM_TEST=1 ./t.test -test.v
+  package:
+    needs: [linux, windows, mac]
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod }
+      - run: |
+          V=0.1.0; [[ $GITHUB_REF == refs/tags/v* ]] && V=${GITHUB_REF_NAME#v}
+          packaging/build-windows.sh "$V"
+          packaging/build-mac.sh "$V"
+          cd dist && shasum -a 256 2BNet-* > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with: { name: 2BNet-windows, path: dist/*.exe, if-no-files-found: error }
+      - uses: actions/upload-artifact@v4
+        with: { name: 2BNet-mac, path: dist/*.dmg, if-no-files-found: error }
+      - uses: actions/upload-artifact@v4
+        with: { name: checksums, path: dist/SHA256SUMS.txt }
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: out, merge-multiple: true }
+      - run: gh release create "$GITHUB_REF_NAME" out/* --repo "$GITHUB_REPOSITORY" --generate-notes
+        env: { GH_TOKEN: "${{ github.token }}" }

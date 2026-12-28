@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2BNet</title>
+<link rel="icon" href="icon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <header>
+    <img src="icon.png" alt="" width="24" height="24">
+    <h1>2BNet</h1>
+    <button id="quit" class="icon" title="خروج از برنامه" aria-label="خروج از برنامه">
+      <svg viewBox="0 0 24 24"><path d="M12 3v9"/><path d="M18.4 6.6a9 9 0 1 1-12.8 0"/></svg>
+    </button>
+  </header>
+
+  <section class="status" aria-live="polite">
+    <div class="state"><span id="dot" class="dot"></span><strong id="state">در حال بارگذاری</strong></div>
+    <p id="hint"></p>
+    <div class="actions">
+      <button id="main" class="primary" disabled>اتصال</button>
+      <button id="second" class="secondary" hidden></button>
+    </div>
+  </section>
+
+  <p id="error" class="error" role="alert" hidden></p>
+
+  <section id="live" class="card" hidden>
+    <dl>
+      <div><dt>IP خروجی</dt><dd id="ip" dir="ltr"></dd></div>
+      <div><dt>ترافیک کل سیستم</dt><dd id="verified"></dd></div>
+      <div><dt>پینگ تا سرور</dt><dd id="sping"></dd></div>
+      <div><dt>پینگ تا اینترنت</dt><dd id="nping"></dd></div>
+      <div><dt>دانلود</dt><dd id="down"></dd></div>
+      <div><dt>آپلود</dt><dd id="up"></dd></div>
+      <div><dt>مدت اتصال</dt><dd id="time"></dd></div>
+    </dl>
+    <svg id="chart" viewBox="0 0 300 40" preserveAspectRatio="none" role="img" aria-label="نمودار پینگ تا سرور"><polyline points=""/></svg>
+  </section>
+
+  <form id="form" class="card" autocomplete="off">
+    <h2>سرور SSH</h2>
+    <div class="row">
+      <label class="grow">آدرس IP<input id="host" dir="ltr" inputmode="decimal" spellcheck="false" placeholder="203.0.113.10"></label>
+      <label class="port">پورت<input id="port" dir="ltr" inputmode="numeric" placeholder="22"></label>
+    </div>
+    <label>نام کاربری<input id="user" dir="ltr" spellcheck="false" autocapitalize="off"></label>
+    <label>رمز عبور<input id="password" dir="ltr" type="password" autocomplete="new-password"></label>
+    <label>DNS
+      <select id="dns">
+        <option value="1.1.1.1">Cloudflare (1.1.1.1)</option>
+        <option value="8.8.8.8">Google (8.8.8.8)</option>
+        <option value="9.9.9.9">Quad9 (9.9.9.9)</option>
+        <option value="custom">دلخواه</option>
+      </select>
+    </label>
+    <label id="customdns" hidden>آدرس DNS دلخواه<input id="dnsip" dir="ltr" inputmode="decimal"></label>
+    <div class="pingrow">
+      <button id="ping" type="button" class="secondary">
+        <svg viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>پینگ سرور</button>
+      <span id="pingresult" aria-live="polite"></span>
+    </div>
+  </form>
+</main>
+
+<dialog id="dialog">
+  <h2 id="dtitle"></h2>
+  <p id="dtext"></p>
+  <code id="dcode" dir="ltr" hidden></code>
+  <div class="actions">
+    <button id="dok" class="primary"></button>
+    <button id="dcancel" class="secondary">انصراف</button>
+  </div>
+</dialog>
+<script src="app.js"></script>
+</body>
+</html>

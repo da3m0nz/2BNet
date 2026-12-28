@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# Full-system test on Linux, run as root. Two network namespaces:
+#   client (the user's computer) -- 10.9.0.0/24 -- server (SSH server + "internet")
+# The "internet" is a set of addresses that exist only inside the server
+# namespace, plus a direct route to them, so a leak would really succeed.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+T=$(mktemp -d); PIDS=()
+cleanup() {
+  for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
+  pkill -f "$T/2bnet" || true
+  ip netns del bnc 2>/dev/null || true; ip netns del bns 2>/dev/null || true
+  userdel bnettest 2>/dev/null || true
+  rm -rf "$T" /var/lib/2BNet
+}
+trap cleanup EXIT
+C="ip netns exec bnc"; S="ip netns exec bns"
+pass() { echo "ok   $1"; }
+fail() { echo "FAIL $1"; exit 1; }
+yes_() { if eval "$2" >/dev/null 2>&1; then pass "$1"; else fail "$1"; fi; }
+no_() { if eval "$2" >/dev/null 2>&1; then fail "$1"; else pass "$1"; fi; }
+
+ip netns add bnc; ip netns add bns
+go build -o "$T/internet" ./test/internet
+if ! ip link add vc netns bnc type veth peer name vs netns bns 2>/dev/null; then
+  "$T/internet" link bnc vc bns vs & PIDS+=($!)
+  sleep 0.5
+fi
+$C ip addr add 10.9.0.2/24 dev vc; $S ip addr add 10.9.0.1/24 dev vs
+IP6=; [ -e /proc/net/if_inet6 ] && IP6=1 || echo "note: this kernel has no IPv6, skipping those checks"
+if [ $IP6 ]; then $C ip -6 addr add fd09::2/64 dev vc nodad; $S ip -6 addr add fd09::1/64 dev vs nodad; fi
+for n in "$C" "$S"; do $n ip link set lo up; done
+$C ip link set vc up; $S ip link set vs up
+$C ip route add default via 10.9.0.1
+for a in 203.0.113.80 203.0.113.53; do $S ip addr add $a/32 dev lo; done
+if [ $IP6 ]; then $C ip -6 route add default via fd09::1; $S ip -6 addr add 2001:db8::80/128 dev lo nodad; fi
+
+go build -tags with_gvisor -ldflags "-X main.traceURL=http://203.0.113.80/cdn-cgi/trace" -o "$T/2bnet" .
+useradd -M -s /usr/sbin/nologin bnettest; echo 'bnettest:correct horse' | chpasswd
+mkdir -p /run/sshd
+ssh-keygen -q -t ed25519 -N '' -f "$T/hk1"; ssh-keygen -q -t ed25519 -N '' -f "$T/hk2"
+sshd_start() {
+  $S /usr/sbin/sshd -D -e -f /dev/null -h "$1" -o Port=2222 -o ListenAddress=10.9.0.1 -o PasswordAuthentication=yes \
+    -o UsePAM=no -o PidFile=none -o AllowTcpForwarding="${2:-yes}" 2>>"$T/sshd.log" & SSHD=$!; PIDS+=($SSHD); sleep 0.5
+}
+sshd_stop() { kill $SSHD; pkill -u bnettest || true; pkill -f 'sshd: bnettest' || true; sleep 0.3; }
+sshd_start "$T/hk1"
+$S "$T/internet" >"$T/internet.log" & PIDS+=($!)
+sleep 0.5
+
+WEB="curl -sf -m 4 http://203.0.113.80/"
+yes_ "baseline: internet reachable directly, as the client" "$C $WEB | grep -q 'from 10.9.0.2'"
+[ -z $IP6 ] || yes_ "baseline: IPv6 reachable directly" "$C curl -sf -m 4 'http://[2001:db8::80]/'"
+yes_ "baseline: UDP reachable directly" "$C $T/internet udp 203.0.113.80:9999"
+
+# --- drive the real app through its HTTP API ---
+export HOME="$T/home" XDG_CONFIG_HOME="$T/home/.config" BNET_PRINT_URL=1 BNET_TEST_KEYRING=1; mkdir -p "$XDG_CONFIG_HOME"
+start_app() {
+  : >"$T/url"; $C "$T/2bnet" >"$T/url" 2>"$T/app.err" & APP=$!; PIDS+=($APP)
+  for _ in $(seq 50); do [ -s "$T/url" ] && break; sleep 0.1; done
+  URL=$(cat "$T/url"); BASE=${URL%%/\?*}; rm -f "$T/jar"; $C curl -sf -c "$T/jar" -o /dev/null "$URL"
+}
+api() { $C curl -s -m 25 -b "$T/jar" ${2:+-d "$2"} "$BASE/api/$1"; }
+state() { api state | python3 -c 'import json,sys; s=json.load(sys.stdin)["status"]; print(s["state"], s.get("error",""), s.get("detail",""))'; }
+wait_state() { local s; for _ in $(seq "${2:-60}"); do s=$(state); [[ $s == $1* ]] && return 0; sleep 0.25; done; echo "state is '$s', wanted '$1'"; cat "$T/app.err" "$T/sshd.log" | tail -20; return 1; }
+profile() { echo "{\"host\":\"10.9.0.1\",\"port\":2222,\"user\":\"bnettest\",\"password\":\"$1\",\"dns\":\"203.0.113.53\"}"; }
+start_app
+
+no_ "API refuses requests without the cookie" "$C curl -sf $BASE/api/state"
+no_ "API refuses a foreign Origin" "$C curl -sf -b $T/jar -H 'Origin: http://127.0.0.1:1' $BASE/api/state"
+no_ "API refuses a foreign Host" "$C curl -sf -b $T/jar -H 'Host: evil.test' $BASE/api/state"
+no_ "launch link works only once" "$C curl -s -c - -o /dev/null '$URL' | grep -q bnet_ui"
+yes_ "ping gets 3 of 3 replies" "api ping '{\"host\":\"10.9.0.1\",\"port\":2222}' | grep -q '\"recv\":3'"
+
+api profile "$(profile wrong)" >/dev/null
+FP=$(api connect '{}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["trust"]["fingerprint"])')
+[ "$FP" = "$(ssh-keygen -lf "$T/hk1.pub" | cut -d' ' -f2)" ] && pass "first connection shows the real fingerprint" || fail "fingerprint"
+api trust "{\"fingerprint\":\"$FP\"}" >/dev/null
+sleep 2; wait_state "idle auth" || fail "wrong password is reported"; pass "wrong password is reported"
+yes_ "network is untouched after a failed login" "$C $WEB"
+no_ "password is not on disk" "grep -rq 'wrong' $T/home"
+
+api profile "$(profile 'correct horse')" >/dev/null
+api connect '{}' >/dev/null; wait_state connected || fail "connected"; pass "connected"
+yes_ "web traffic exits from the server" "$C $WEB | grep -qv 'from 10.9.0.2'"
+yes_ "DNS resolves through the tunnel" "$C dig +short +time=5 +tries=1 @8.8.4.4 site.test | grep -q 203.0.113.80"
+yes_ "DNS over TCP resolves too" "$C dig +tcp +short +time=5 +tries=1 @8.8.4.4 site.test | grep -q 203.0.113.80"
+yes_ "AAAA answers are empty" "[ -z \"\$($C dig +short +time=5 +tries=1 @8.8.4.4 site.test AAAA)\" ]"
+no_ "UDP cannot leave" "$C $T/internet udp 203.0.113.80:9999"
+[ -z $IP6 ] || no_ "IPv6 cannot leave" "$C curl -sf -m 4 'http://[2001:db8::80]/'"
+no_ "a program bound to the real network card cannot leave" "$C curl -sf -m 3 --interface vc http://203.0.113.80/"
+no_ "DNS bound to the real network card cannot leave" "$C dig +time=2 +tries=1 -b 10.9.0.2 @10.9.0.1 site.test"
+$C curl -sf -m 30 http://203.0.113.80/big | sha256sum >"$T/a"; $S curl -sf http://203.0.113.80/big | sha256sum >"$T/b"
+yes_ "20 MB download arrives intact" "cmp $T/a $T/b"
+sleep 3
+api state | python3 -c '
+import json,sys; v=json.load(sys.stdin); s=v["status"]
+assert s["server_ping"]>=0 and s["net_ping"]>=0, s
+assert s["down"]>20_000_000 and s["exit_ip"]=="203.0.113.80", s
+assert v["verified"]=="ok", v' && pass "live ping, traffic, exit IP and whole-system check"
+
+# --- kill switch ---
+sshd_stop; wait_state reconnecting || fail "lost server is noticed"; pass "lost server is noticed"
+no_ "internet is blocked while the server is down" "$C $WEB"
+sshd_start "$T/hk1"; wait_state connected 100 || fail "reconnects by itself"; pass "reconnects by itself"
+yes_ "traffic flows again" "$C $WEB"
+
+kill -9 "$APP"; sleep 1
+yes_ "tunnel survives a crash of the app" "$C $WEB | grep -qv 'from 10.9.0.2'"
+start_app; wait_state connected || fail "restarted app attaches to the running tunnel"; pass "restarted app attaches to the running tunnel"
+
+pkill -9 -f "$T/2bnet --helper"; sleep 1
+no_ "internet stays blocked when the helper is killed" "$C $WEB"
+wait_state blocked || fail "app reports the block"; pass "app reports the block"
+api profile "$(profile 'correct horse')" >/dev/null # the test keyring lives in memory
+api connect '{}' >/dev/null; wait_state connected || fail "can connect again from the blocked state"; pass "can connect again from the blocked state"
+yes_ "traffic flows after that" "$C $WEB"
+
+sshd_stop; sshd_start "$T/hk2"
+wait_state "blocked hostkey" 100 || fail "changed host key stops the connection"; pass "changed host key stops the connection"
+no_ "and the internet stays blocked" "$C $WEB"
+api disconnect '{}' >/dev/null; wait_state idle || fail "unblock works"; pass "unblock works"
+yes_ "direct connection is back" "$C $WEB | grep -q 'from 10.9.0.2'"
+
+sshd_stop; sshd_start "$T/hk1" no
+api connect '{}' >/dev/null; sleep 1; wait_state "idle forwarding" || fail "server without forwarding is reported"; pass "server without forwarding is reported"
+yes_ "network is untouched after that" "$C $WEB"
+sshd_stop; sshd_start "$T/hk1"
+api connect '{}' >/dev/null; wait_state connected
+api quit '{}' >/dev/null; sleep 1
+yes_ "quit restores the direct connection" "$C $WEB | grep -q 'from 10.9.0.2'"
+no_ "quit leaves no process behind" "pgrep -f $T/2bnet"
+echo "all passed"
