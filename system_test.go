@@ -161,7 +161,9 @@ func systemLeakTest(t *testing.T, server netip.AddrPort) {
 	if out := site("direct.example"); !strings.Contains(out, marker) {
 		t.Errorf("direct sites are off, but one still goes directly: %q", out)
 	}
-	if c, err := boundDialer(*h.physical.Load()).Dial("tcp4", "1.0.0.1:80"); err == nil {
+	bound := boundDialer(*h.physical.Load())
+	bound.Timeout = 4 * time.Second // the firewall drops silently on macOS
+	if c, err := bound.Dial("tcp4", "1.0.0.1:80"); err == nil {
 		c.Close()
 		t.Error("the firewall stays open after direct sites are switched off")
 	}
