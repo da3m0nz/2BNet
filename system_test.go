@@ -75,6 +75,12 @@ func systemLeakTest(t *testing.T, server netip.AddrPort) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Same order as controller.run.
+	if err := systemDNSSet("1.1.1.1"); err != nil {
+		dev.close()
+		t.Fatal(err)
+	}
+	defer systemDNSRestore()
 	if err := killSwitchOn(dev, server); err != nil {
 		dev.close()
 		t.Fatal(err)
@@ -105,6 +111,7 @@ func systemLeakTest(t *testing.T, server netip.AddrPort) {
 	if out := get(); out != "" {
 		t.Errorf("leak after the tunnel died: %q", out)
 	}
+	systemDNSRestore()
 	if err := killSwitchOff(); err != nil {
 		t.Fatal(err)
 	}
